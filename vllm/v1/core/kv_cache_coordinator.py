@@ -15,6 +15,7 @@ from vllm.v1.core.dsa_shared_pool import (
     PrefillLayerBundlePool,
     dsa_block_pool_index,
     dsa_scratch_blocks_for_topk,
+    dsa_scratch_multiplier,
     dsa_shared_block_layout,
     layerwise_prefill_bank_count,
 )
@@ -215,6 +216,7 @@ class KVCacheCoordinator(ABC):
             )
             for i, kv_cache_group in enumerate(self.kv_cache_config.kv_cache_groups)
         )
+        self._ring_managers: list[DSALatentManager] = []
         if (
             self.use_per_group_block_pools or self.use_dsa_shared_block_pool
         ) and self.kv_cache_config.dsa_index_topk is not None:
@@ -232,6 +234,9 @@ class KVCacheCoordinator(ABC):
                         dsa_scratch_rows,
                     )
                     manager.scratch_blocks = scratch_blocks
+                    manager.ring_scratch = dsa_scratch_multiplier() == 2
+                    if manager.ring_scratch:
+                        self._ring_managers.append(manager)
                     logger.info(
                         "DSA latent scratch blocks: topk=%d spec_tokens=%d "
                         "rows=%d block_size=%d scratch_blocks=%d.",
@@ -334,6 +339,10 @@ class KVCacheCoordinator(ABC):
         """Whether the allocation can be satisfied. With per-group block pools,
         EVERY group's demand must fit its own pool; with a single shared pool,
         the summed demand must fit that pool."""
+        for manager in self._ring_managers:
+            ring = manager.new_ring_blocks(request_id, dsa_compact_external_load)
+            if ring and not manager.block_pool.has_contiguous_blocks(ring):
+                return False
         per_group = self.get_num_blocks_to_allocate_per_group(
             request_id,
             num_tokens,

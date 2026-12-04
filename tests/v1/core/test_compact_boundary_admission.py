@@ -195,6 +195,7 @@ def test_boundary_compact_bundle_cost_and_exact_capacity(scratch_rows, free):
     manager.kv_cache_spec = NS()
     manager.block_size = 128
     manager.scratch_blocks = scratch_rows * 2048 // 128
+    manager.ring_scratch = False
     kwargs, _ = schedule_allocation()
     reusable = kwargs["num_external_computed_tokens"]
     allocation_end = reusable + kwargs["num_lookahead_tokens"]
@@ -222,6 +223,7 @@ def test_boundary_compact_bundle_cost_and_exact_capacity(scratch_rows, free):
     ns = dict(time=time, _last_starve_log=[time.monotonic()], logger=Mock(), SERVING_PERF_ENABLED=False)
     exec(compile(module, str(path), "exec"), ns)
     coordinator = NS(
+        _ring_managers=(),
         get_num_blocks_to_allocate_per_group=lambda *args: [len(latent), index_blocks],
         use_per_group_block_pools=False,
         use_dsa_shared_block_pool=True,

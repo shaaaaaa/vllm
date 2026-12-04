@@ -31,6 +31,23 @@ def dsa_block_pool_index(
     return 0
 
 
+def dsa_decode_prefetch_type() -> int:
+    """Select the D-node transfer implementation, including older launch files."""
+    value = os.getenv("VLLM_ASCEND_SFA_PREFETCH_TYPE")
+    if value is None:
+        legacy = os.getenv("VLLM_ASCEND_SFA_PREFETCH_HOST_DMA", "0")
+        if legacy not in ("0", "1"):
+            raise ValueError("VLLM_ASCEND_SFA_PREFETCH_HOST_DMA must be 0 or 1")
+        return 2 if legacy == "1" else 0
+    if value not in ("0", "1", "2", "3"):
+        raise ValueError("VLLM_ASCEND_SFA_PREFETCH_TYPE must be 0, 1, 2 or 3")
+    return int(value)
+
+
+def dsa_scratch_multiplier() -> int:
+    return 2 if os.getenv("VLLM_ASCEND_SFA_PREFETCH_TYPE") == "3" else 1
+
+
 def dsa_scratch_blocks_for_topk(
     index_topk: int,
     block_size: int,
@@ -50,7 +67,7 @@ def dsa_scratch_blocks_for_topk(
             f"index_topk={index_topk}, block_size={block_size}. Configure "
             "index_topk to N * block_size."
         )
-    return num_rows * index_topk // block_size
+    return dsa_scratch_multiplier() * num_rows * index_topk // block_size
 
 
 def paired_bank_indexer_block_map(bundle_slots: int) -> tuple[int, ...]:
@@ -473,6 +490,8 @@ class DSASharedBundleAllocator:
         self,
         owner: DSASharedBlockOwner,
         num_bundles: int,
+        *,
+        contiguous: bool = False,
     ) -> tuple[int, ...]:
         if num_bundles <= 0:
             return ()
@@ -482,6 +501,10 @@ class DSASharedBundleAllocator:
             )
         chosen = self._take_from_best_contiguous_range(num_bundles)
         if chosen is None:
+            if contiguous:
+                raise ValueError(
+                    f"No contiguous range for {num_bundles} DSA scratch bundles"
+                )
             chosen_list: list[int] = []
             while len(chosen_list) < num_bundles:
                 need = num_bundles - len(chosen_list)

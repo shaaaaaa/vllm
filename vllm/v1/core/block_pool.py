@@ -69,10 +69,20 @@ class DSASharedLogicalBlockPool:
             self.null_block.bank_block_ids = (0,) * allocator.bank_count
         self.kv_event_queue: list[KVCacheEvent] = []
 
-    def get_new_blocks(self, num_blocks: int) -> list[KVCacheBlock]:
+    def has_contiguous_blocks(self, num_blocks: int) -> bool:
+        return isinstance(self.allocator, DSASharedBundleAllocator) and (
+            self.allocator.largest_free_range
+            >= self.get_num_bundles_to_allocate(num_blocks)
+        )
+
+    def get_new_blocks(
+        self, num_blocks: int, *, contiguous: bool = False
+    ) -> list[KVCacheBlock]:
         if num_blocks > self.get_num_free_blocks():
             raise ValueError(f"Cannot get {num_blocks} free blocks from the pool")
         if isinstance(self.allocator, PrefillLayerBundlePool):
+            if contiguous:
+                raise ValueError("Contiguous scratch allocation requires a decode pool")
             logical_bundle_count = (
                 self.allocator.logical_bundle_count_for_blocks(
                     self.owner, num_blocks
@@ -107,7 +117,11 @@ class DSASharedLogicalBlockPool:
         bundle_count = self.allocator.bundle_count_for_blocks(
             self.owner, num_blocks
         )
-        bundle_ids = self.allocator.allocate(self.owner, bundle_count)
+        bundle_ids = (
+            self.allocator.allocate(self.owner, bundle_count, contiguous=True)
+            if contiguous
+            else self.allocator.allocate(self.owner, bundle_count)
+        )
         block_ids: list[int] = []
         for bundle_id in bundle_ids:
             block_ids.extend(self.layout.block_ids_for_bundle(self.owner, bundle_id))
@@ -527,7 +541,23 @@ class BlockPool:
                 )
             )
 
-    def get_new_blocks(self, num_blocks: int) -> list[KVCacheBlock]:
+    def _contiguous_start(self, num_blocks: int) -> int | None:
+        length = 0
+        for block in self.blocks:
+            if block.prev_free_block is None or block.is_null:
+                length = 0
+                continue
+            length += 1
+            if length == num_blocks:
+                return block.block_id + 1 - length
+        return None
+
+    def has_contiguous_blocks(self, num_blocks: int) -> bool:
+        return num_blocks == 0 or self._contiguous_start(num_blocks) is not None
+
+    def get_new_blocks(
+        self, num_blocks: int, *, contiguous: bool = False
+    ) -> list[KVCacheBlock]:
         """Get new blocks from the free block pool.
 
         Note that we do not check block cache in this function.
@@ -541,7 +571,15 @@ class BlockPool:
         if num_blocks > self.get_num_free_blocks():
             raise ValueError(f"Cannot get {num_blocks} free blocks from the pool")
 
-        ret: list[KVCacheBlock] = self.free_block_queue.popleft_n(num_blocks)
+        if contiguous and num_blocks:
+            base = self._contiguous_start(num_blocks)
+            if base is None:
+                raise ValueError(f"No contiguous range for {num_blocks} scratch blocks")
+            ret = self.blocks[base : base + num_blocks]
+            for block in ret:
+                self.free_block_queue.remove(block)
+        else:
+            ret = self.free_block_queue.popleft_n(num_blocks)
 
         # In order to only iterate the list once, we duplicated code a bit
         if self.enable_caching:

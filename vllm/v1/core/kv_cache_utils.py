@@ -20,6 +20,7 @@ from vllm.utils.math_utils import cdiv
 from vllm.utils.mem_utils import format_gib
 from vllm.v1.core.dsa_shared_pool import (
     DSABlockAllocationMode,
+    dsa_scratch_multiplier,
     dsa_shared_block_layout,
     layerwise_prefill_bank_count,
     layerwise_prefill_bundle_multiplier,
@@ -889,7 +890,10 @@ def _dsa_compact_startup_bundles(
     latent_tokens = latent_slots * latent_dcp_size
     indexer_tokens = indexer_block_size * layout.indexer_blocks_per_bundle
     dense_end = min(max_tokens, max(scratch_tokens, dense_tokens))
-    required = cdiv(dense_end, latent_tokens) + cdiv(dense_end, indexer_tokens)
+    dense_latent = dense_end
+    if latent_dcp_size == 1 and dsa_scratch_multiplier() == 2:
+        dense_latent = max(dense_latent, scratch_tokens)
+    required = cdiv(dense_latent, latent_tokens) + cdiv(dense_end, indexer_tokens)
     if max_tokens <= dense_end:
         return required
     scratch = cdiv(scratch_tokens, latent_slots)
@@ -1389,7 +1393,7 @@ def get_kv_cache_config_from_groups(
     dsa_num_speculative_tokens = max(
         int(getattr(vllm_config, "num_speculative_tokens", 0)), 0
     )
-    dsa_sparse_rows = dsa_num_speculative_tokens + 1
+    dsa_sparse_rows = (dsa_num_speculative_tokens + 1) * dsa_scratch_multiplier()
 
     if len(kv_cache_groups) == 0:
         # Attention free models do not have KV cache.

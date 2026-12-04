@@ -43,6 +43,34 @@ def specs(c8=True):
     return latent, indexer
 
 
+def test_circular_decode_scratch_policy(api, monkeypatch):
+    monkeypatch.setenv("VLLM_ASCEND_SFA_PREFETCH_HOST_DMA", "1")
+    for mode in range(4):
+        monkeypatch.setenv("VLLM_ASCEND_SFA_PREFETCH_TYPE", str(mode))
+        assert api.dsa_decode_prefetch_type() == mode
+        blocks = api.dsa_scratch_blocks_for_topk(2048, 128, 2)
+        assert blocks == (64 if mode == 3 else 32)
+    monkeypatch.delenv("VLLM_ASCEND_SFA_PREFETCH_TYPE")
+    assert api.dsa_decode_prefetch_type() == 2
+    monkeypatch.setenv("VLLM_ASCEND_SFA_PREFETCH_TYPE", "4")
+    with pytest.raises(ValueError, match="0, 1, 2 or 3"):
+        api.dsa_decode_prefetch_type()
+
+
+def test_circular_scratch_fragmentation_preserves_allocator(api):
+    layout = api.dsa_shared_block_layout(*specs(), capacity_bundles=8)
+    alloc = api.DSASharedBundleAllocator(layout)
+    owner = api.DSASharedBlockOwner.LATENT
+    ids = alloc.allocate(owner, 8)
+    alloc.free(owner, ids[::2])
+    assert alloc.free_bundle_count == 4 and alloc.largest_free_range == 1
+    with pytest.raises(ValueError, match="contiguous"):
+        alloc.allocate(owner, 3, contiguous=True)
+    assert alloc.free_bundle_count == 4 and alloc.largest_free_range == 1
+    alloc.free(owner, [2])
+    assert alloc.allocate(owner, 3, contiguous=True) == (1, 2, 3)
+
+
 @pytest.mark.parametrize("c8", [False, True])
 def test_shared_key_ownership_covers_exact_latent_bytes(api, c8):
     layout = api.dsa_shared_block_layout(*specs(c8), capacity_bundles=4)
@@ -87,6 +115,7 @@ def test_actual_sizing_charges_null_bundle_and_all_scales(api, c8, layers, align
     )
     namespace = dict(
         dsa_shared_block_layout=api.dsa_shared_block_layout,
+        dsa_scratch_multiplier=api.dsa_scratch_multiplier,
         dsa_two_groups_enabled=lambda: True,
         dsa_shared_pool_enabled=lambda: True,
         layerwise_prefill_p_node_enabled=lambda: False,
@@ -188,6 +217,7 @@ def profiling_case(api, monkeypatch):
     module.body.extend(functions)
     ns = dict(
         dsa_shared_block_layout=api.dsa_shared_block_layout,
+        dsa_scratch_multiplier=api.dsa_scratch_multiplier,
         dsa_two_groups_enabled=lambda: True,
         dsa_shared_pool_enabled=lambda: True,
         layerwise_prefill_p_node_enabled=lambda: False,

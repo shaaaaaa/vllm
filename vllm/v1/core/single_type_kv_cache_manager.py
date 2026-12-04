@@ -229,7 +229,8 @@ class SingleTypeKVCacheManager(ABC):
 
         if num_external_computed_tokens > 0:
             # Allocate new blocks for external computed tokens.
-            allocated_blocks = self.block_pool.get_new_blocks(
+            allocated_blocks = self._allocate_request_blocks(
+                request_id,
                 cdiv(num_total_computed_tokens, self.block_size) - len(req_blocks)
             )
             req_blocks.extend(allocated_blocks)
@@ -259,11 +260,16 @@ class SingleTypeKVCacheManager(ABC):
         if num_new_blocks <= 0:
             return []
         else:
-            new_blocks = self.block_pool.get_new_blocks(num_new_blocks)
+            new_blocks = self._allocate_request_blocks(request_id, num_new_blocks)
             req_blocks.extend(new_blocks)
             if type(self.kv_cache_spec) is FullAttentionSpec:
                 self.new_block_ids.extend(b.block_id for b in new_blocks)
             return new_blocks
+
+    def _allocate_request_blocks(
+        self, request_id: str, count: int
+    ) -> list[KVCacheBlock]:
+        return self.block_pool.get_new_blocks(count)
 
     def take_new_block_ids(self) -> list[int]:
         """Drain and return block IDs allocated since the last call."""
@@ -510,6 +516,39 @@ class DSALatentManager(FullAttentionManager):
     """
 
     scratch_blocks = 0
+    ring_scratch = False
+
+    def _initial_scratch_blocks(self, prefix_tokens: int) -> int:
+        offset = self._dcp_compact_block_offset()
+        blocks = offset or self._round_up_to_bundle(self.scratch_blocks)
+        if not self.ring_scratch and not offset:
+            prefix = self._round_up_to_bundle(cdiv(prefix_tokens, self.block_size))
+            blocks = min(blocks, prefix)
+        return blocks
+
+    def new_ring_blocks(self, request_id: str, compact: bool) -> int:
+        if not self.ring_scratch or self.req_to_blocks.get(request_id):
+            return 0
+        # With DCP only a shifted compact table can have remapped history.
+        # Ordinary decode can release saved history later in a long generation.
+        if not compact and self._dcp_compact_block_offset():
+            return 0
+        return self._round_up_to_bundle(self.scratch_blocks)
+
+    def _allocate_request_blocks(
+        self, request_id: str, count: int
+    ) -> list[KVCacheBlock]:
+        ring = self.new_ring_blocks(request_id, compact=False) if count > 0 else 0
+        if not ring:
+            return super()._allocate_request_blocks(request_id, count)
+        prefix = self.block_pool.get_new_blocks(ring, contiguous=True)
+        if count <= ring:
+            return prefix
+        try:
+            return prefix + self.block_pool.get_new_blocks(count - ring)
+        except BaseException:
+            self.block_pool.free_blocks(prefix)
+            raise
 
     def is_compact_external(self, request_id: str) -> bool:
         compact_requests = getattr(
@@ -565,7 +604,11 @@ class DSALatentManager(FullAttentionManager):
             return list(range(offset + required_blocks))
 
         scratch_end = offset or self._round_up_to_bundle(self.scratch_blocks)
-        if not offset and prefix_tokens < self.scratch_blocks * self.block_size:
+        if (
+            not self.ring_scratch
+            and not offset
+            and prefix_tokens < self.scratch_blocks * self.block_size
+        ):
             # A resident short prefix needs no unused sparse scratch rows.
             # Grow that prefix normally as decode/lookahead consumes more slots.
             scratch_end = min(scratch_end, required_blocks)
@@ -632,13 +675,16 @@ class DSALatentManager(FullAttentionManager):
     ) -> int:
         prefix_tokens = self._compact_external_prefix_tokens.get(request_id)
         if prefix_tokens is None:
-            return super().get_num_blocks_to_allocate(
+            needed = super().get_num_blocks_to_allocate(
                 request_id,
                 num_tokens,
                 new_computed_blocks,
                 total_computed_tokens,
                 num_tokens_main_model,
             )
+            if self.ring_scratch and needed:
+                needed = max(needed, self.new_ring_blocks(request_id, compact=False))
+            return needed
         required_indices = self._compact_required_indices(
             prefix_tokens,
             num_tokens,
@@ -670,13 +716,12 @@ class DSALatentManager(FullAttentionManager):
         assert num_external_computed_tokens > 0
         prefix_tokens = num_local_computed_tokens + num_external_computed_tokens
         offset = self._dcp_compact_block_offset()
-        scratch_blocks = offset or self._round_up_to_bundle(self.scratch_blocks)
-        if not offset and prefix_tokens < self.scratch_blocks * self.block_size:
-            scratch_blocks = min(
-                scratch_blocks,
-                self._round_up_to_bundle(cdiv(prefix_tokens, self.block_size)),
-            )
-        allocated_blocks = self.block_pool.get_new_blocks(scratch_blocks)
+        scratch_blocks = self._initial_scratch_blocks(prefix_tokens)
+        allocated_blocks = (
+            self.block_pool.get_new_blocks(scratch_blocks, contiguous=True)
+            if self.ring_scratch
+            else self.block_pool.get_new_blocks(scratch_blocks)
+        )
         assert len(allocated_blocks) == scratch_blocks
 
         logical_blocks = max(

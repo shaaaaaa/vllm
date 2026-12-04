@@ -93,7 +93,29 @@ def actual_manager(bundle_width, dcp_size=1):
     manager.kv_cache_spec = NS(dsa_dcp_size=dcp_size if dcp_size > 1 else None)
     manager.block_size = 128 * dcp_size
     manager.scratch_blocks = 32
+    manager.ring_scratch = False
     return manager
+
+
+@pytest.mark.parametrize("dcp_size", [1, 4])
+def test_ring_admission_keeps_private_scratch_separate_from_dense_dcp(
+    api, monkeypatch, dcp_size
+):
+    monkeypatch.setenv("VLLM_ASCEND_SFA_PREFETCH_TYPE", "3")
+    _, _, layout = case(api)
+    bundles = methods(api)["_dsa_compact_startup_bundles"](
+        128,
+        layout,
+        latent_block_size=128,
+        indexer_block_size=128,
+        scratch_tokens=8192,
+        dense_tokens=8192,
+        latent_dcp_size=dcp_size,
+    )
+    expected_latent = 64 if dcp_size == 1 else 1
+    assert bundles == 1 + (
+        expected_latent + layout.latent_blocks_per_bundle - 1
+    ) // layout.latent_blocks_per_bundle
 
 
 @pytest.mark.parametrize("precision", ["bf16", "uniform", "mixed"])

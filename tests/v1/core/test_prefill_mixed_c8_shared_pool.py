@@ -30,6 +30,7 @@ def utilities(api, prefill):
     ]
     ns = dict(
         dsa_shared_block_layout=api.dsa_shared_block_layout,
+        dsa_scratch_multiplier=api.dsa_scratch_multiplier,
         dsa_two_groups_enabled=lambda: True,
         dsa_shared_pool_enabled=lambda: True,
         layerwise_prefill_p_node_enabled=lambda: prefill,
