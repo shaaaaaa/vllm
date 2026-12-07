@@ -517,6 +517,37 @@ class DSALatentManager(FullAttentionManager):
 
     scratch_blocks = 0
     ring_scratch = False
+    preload = None
+    _pending_preload = None
+
+    def prepare_preload(self, request) -> None:
+        """Keep only this admission probe. Blocks are acquired after all groups fit."""
+        from vllm.v1.core.dsa_shared_pool import DSAPreloadLayout
+
+        self._pending_preload = None
+        offset = getattr(request, "dsa_preload_offset", None)
+        if offset is None or request.request_id in self._preloaded:
+            return
+        origin = self._dcp_compact_block_offset()
+        ring = origin or self.scratch_blocks
+        layout = DSAPreloadLayout.for_prompt(
+            request.num_prompt_tokens, offset, self.preload[1], ring,
+            self.block_size, self._blocks_per_bundle(), origin,
+        )
+        self._pending_preload = (request.request_id, layout)
+
+    def _extra_preload_blocks(self, request_id: str, tokens: int) -> int:
+        layout = self._preloaded[request_id]
+        return layout.extra_blocks(
+            tokens,
+            self.block_size,
+            len(self.req_to_blocks[request_id]),
+            self._blocks_per_bundle(),
+        )
+
+    def get_preload_boundary(self, request_id: str) -> int | None:
+        layout = self._preloaded.get(request_id)
+        return layout.planner_boundary if layout is not None else None
 
     def _initial_scratch_blocks(self, prefix_tokens: int) -> int:
         offset = self._dcp_compact_block_offset()
@@ -529,6 +560,12 @@ class DSALatentManager(FullAttentionManager):
     def new_ring_blocks(self, request_id: str, compact: bool) -> int:
         if not self.ring_scratch or self.req_to_blocks.get(request_id):
             return 0
+        if (
+            compact
+            and self._pending_preload is not None
+            and self._pending_preload[0] == request_id
+        ):
+            return self._pending_preload[1].resident_blocks
         # With DCP only a shifted compact table can have remapped history.
         # Ordinary decode can release saved history later in a long generation.
         if not compact and self._dcp_compact_block_offset():
@@ -561,6 +598,7 @@ class DSALatentManager(FullAttentionManager):
         # Per-request state for complete external DSA hits.
         self._compact_external_prefix_tokens: dict[str, int] = {}
         self._compact_external_released_blocks: dict[str, int] = {}
+        self._preloaded = {}
 
     def _blocks_per_bundle(self) -> int:
         return getattr(self.block_pool, "blocks_per_bundle", 1)
@@ -649,6 +687,14 @@ class DSALatentManager(FullAttentionManager):
         num_tokens_main_model: int,
     ) -> int:
         """Admission cost for an initial complete external DSA hit."""
+        if self.preload is not None:
+            if request_id in self._preloaded:
+                return self._extra_preload_blocks(request_id, num_tokens)
+            if (
+                self._pending_preload is not None
+                and self._pending_preload[0] == request_id
+            ):
+                return self._pending_preload[1].resident_blocks
         if self.ring_scratch or self._dcp_compact_block_offset():
             # A capacity probe can fail. Only allocation establishes a shifted table.
             total_computed_tokens = self._compact_external_prefix_tokens.get(
@@ -677,6 +723,8 @@ class DSALatentManager(FullAttentionManager):
         num_tokens_main_model: int,
     ) -> int:
         prefix_tokens = self._compact_external_prefix_tokens.get(request_id)
+        if self.preload is not None and request_id in self._preloaded:
+            return self._extra_preload_blocks(request_id, num_tokens)
         if prefix_tokens is None:
             needed = super().get_num_blocks_to_allocate(
                 request_id,
@@ -719,6 +767,22 @@ class DSALatentManager(FullAttentionManager):
         )
         assert num_external_computed_tokens > 0
         prefix_tokens = num_local_computed_tokens + num_external_computed_tokens
+        pending = self._pending_preload
+        if pending is not None and pending[0] == request_id:
+            layout = pending[1]
+            physical = self.block_pool.get_new_blocks(
+                layout.resident_blocks, contiguous=True
+            )
+            table = self.req_to_blocks[request_id]
+            table.extend(physical[:layout.ring_blocks])
+            table.extend([self._null_block] * (layout.tail_column - layout.ring_blocks))
+            table.extend(physical[layout.ring_blocks:])
+            self._preloaded[request_id] = layout
+            self._pending_preload = None
+            self._compact_external_prefix_tokens[request_id] = prefix_tokens
+            self._compact_external_released_blocks[request_id] = 0
+            self.num_cached_block[request_id] = len(table)
+            return
         offset = self._dcp_compact_block_offset()
         scratch_blocks = self._initial_scratch_blocks(prefix_tokens)
         allocated_blocks = (
@@ -768,6 +832,13 @@ class DSALatentManager(FullAttentionManager):
     ) -> list[KVCacheBlock]:
         prefix_tokens = self._compact_external_prefix_tokens.get(request_id)
         assert prefix_tokens is not None
+        if self.preload is not None and request_id in self._preloaded:
+            extra = self._extra_preload_blocks(request_id, num_tokens)
+            if not extra:
+                return []
+            pages = self.block_pool.get_new_blocks(extra)
+            self.req_to_blocks[request_id].extend(pages)
+            return pages
 
         required_indices = self._compact_required_indices(
             prefix_tokens,
@@ -878,6 +949,8 @@ class DSALatentManager(FullAttentionManager):
 
     def free(self, request_id: str) -> None:
         prefix_tokens = self._compact_external_prefix_tokens.pop(request_id, None)
+        if self.preload is not None:
+            self._preloaded.pop(request_id, None)
         self._compact_external_released_blocks.pop(request_id, None)
         if prefix_tokens is not None and SERVING_PERF_DETAILED:
             req_blocks = self.req_to_blocks.get(request_id, ())
@@ -907,7 +980,9 @@ class DSALatentManager(FullAttentionManager):
         request_id: str,
         committed_end: int,
     ) -> int:
-        if committed_end <= 0:
+        if committed_end <= 0 or (
+            self.preload is not None and request_id in self._preloaded
+        ):
             return 0
         blocks = self.req_to_blocks.get(request_id)
         if not blocks:

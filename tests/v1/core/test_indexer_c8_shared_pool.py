@@ -116,6 +116,9 @@ def test_actual_sizing_charges_null_bundle_and_all_scales(api, c8, layers, align
     namespace = dict(
         dsa_shared_block_layout=api.dsa_shared_block_layout,
         dsa_scratch_multiplier=api.dsa_scratch_multiplier,
+        dsa_scratch_tokens=api.dsa_scratch_tokens,
+        dsa_preload_config=api.dsa_preload_config,
+        DSAPreloadLayout=api.DSAPreloadLayout,
         dsa_two_groups_enabled=lambda: True,
         dsa_shared_pool_enabled=lambda: True,
         layerwise_prefill_p_node_enabled=lambda: False,
@@ -218,6 +221,9 @@ def profiling_case(api, monkeypatch):
     ns = dict(
         dsa_shared_block_layout=api.dsa_shared_block_layout,
         dsa_scratch_multiplier=api.dsa_scratch_multiplier,
+        dsa_scratch_tokens=api.dsa_scratch_tokens,
+        dsa_preload_config=api.dsa_preload_config,
+        DSAPreloadLayout=api.DSAPreloadLayout,
         dsa_two_groups_enabled=lambda: True,
         dsa_shared_pool_enabled=lambda: True,
         layerwise_prefill_p_node_enabled=lambda: False,

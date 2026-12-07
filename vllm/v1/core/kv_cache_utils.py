@@ -20,7 +20,10 @@ from vllm.utils.math_utils import cdiv
 from vllm.utils.mem_utils import format_gib
 from vllm.v1.core.dsa_shared_pool import (
     DSABlockAllocationMode,
+    DSAPreloadLayout,
+    dsa_preload_config,
     dsa_scratch_multiplier,
+    dsa_scratch_tokens,
     dsa_shared_block_layout,
     layerwise_prefill_bank_count,
     layerwise_prefill_bundle_multiplier,
@@ -883,7 +886,7 @@ def _dsa_compact_startup_bundles(
         or scratch_tokens <= 0
         or type(dense_tokens) is not int
         or dense_tokens < 0
-        or scratch_tokens % latent_block_size
+        or (scratch_tokens % latent_block_size and dsa_scratch_multiplier() == 1)
     ):
         raise ValueError("Invalid DSA compact startup residency limits")
     latent_slots = latent_block_size * layout.latent_blocks_per_bundle
@@ -894,6 +897,28 @@ def _dsa_compact_startup_bundles(
     if latent_dcp_size == 1 and dsa_scratch_multiplier() == 2:
         dense_latent = max(dense_latent, scratch_tokens)
     required = cdiv(dense_latent, latent_tokens) + cdiv(dense_end, indexer_tokens)
+    preload = dsa_preload_config()
+    if preload is not None:
+        window, decode = preload
+        span = latent_block_size * latent_dcp_size
+        ring = cdiv(scratch_tokens, latent_block_size)
+        origin = (
+            cdiv(ring, layout.latent_blocks_per_bundle)
+            * layout.latent_blocks_per_bundle
+            if latent_dcp_size > 1
+            else 0
+        )
+        # Test both the maximum prompt and the largest partially occupied first
+        # page. Bounds at most one extra page for all smaller prompt alignments.
+        for n in (max_tokens, max_tokens - (max_tokens - window - (span - 1)) % span):
+            if n > 0:
+                tail = DSAPreloadLayout.for_prompt(n, max(0, n - window), decode,
+                    origin or ring, span, layout.latent_blocks_per_bundle, origin)
+                required = max(
+                    required,
+                    tail.resident_blocks // layout.latent_blocks_per_bundle
+                    + cdiv(n, indexer_tokens),
+                )
     if max_tokens <= dense_end:
         return required
     scratch = cdiv(scratch_tokens, latent_slots)
@@ -1393,7 +1418,8 @@ def get_kv_cache_config_from_groups(
     dsa_num_speculative_tokens = max(
         int(getattr(vllm_config, "num_speculative_tokens", 0)), 0
     )
-    dsa_sparse_rows = (dsa_num_speculative_tokens + 1) * dsa_scratch_multiplier()
+    dsa_sparse_rows = dsa_num_speculative_tokens + 1
+    scratch_tokens = dsa_scratch_tokens(int(dsa_index_topk or 0) * dsa_sparse_rows)
 
     if len(kv_cache_groups) == 0:
         # Attention free models do not have KV cache.
@@ -1564,9 +1590,7 @@ def get_kv_cache_config_from_groups(
                     f"block_size={latent_group.kv_cache_spec.block_size}"
                 )
             scratch_blocks = (
-                int(dsa_index_topk)
-                * dsa_sparse_rows
-                // latent_group.kv_cache_spec.block_size
+                cdiv(scratch_tokens, latent_group.kv_cache_spec.block_size)
                 if dsa_index_topk is not None
                 else 0
             )
@@ -1785,7 +1809,7 @@ def get_kv_cache_config_from_groups(
                     f"index_topk={dsa_index_topk}, block_size={block}"
                 )
             scratch = (
-                int(dsa_index_topk) * dsa_sparse_rows // block
+                cdiv(scratch_tokens, block)
                 if dsa_index_topk is not None
                 else 0
             )

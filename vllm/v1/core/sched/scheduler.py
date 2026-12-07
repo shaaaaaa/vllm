@@ -388,6 +388,7 @@ class Scheduler(SchedulerInterface):
             hash_block_size=self.block_size,
             metrics_collector=self.kv_metrics_collector,
         )
+        self._preload_manager = self.kv_cache_manager.coordinator.preload_manager
         self.use_pp = self.parallel_config.pipeline_parallel_size > 1
         self.use_v2_model_runner = envs.VLLM_USE_V2_MODEL_RUNNER
 
@@ -1452,8 +1453,9 @@ class Scheduler(SchedulerInterface):
         )
         previous_computed_tokens = request.num_computed_tokens
         self.kv_cache_manager.free(request)
-        if self._dsa_dcp:
+        if self._dsa_dcp or getattr(request, "dsa_preload_offset", None) is not None:
             request.dsa_compact_allocated = False
+            request.dsa_preload_offset = None
         self.encoder_cache_manager.free(request)
         request.status = RequestStatus.PREEMPTED
         request.num_computed_tokens = 0
@@ -1550,6 +1552,14 @@ class Scheduler(SchedulerInterface):
                 for req_id in scheduler_output.num_scheduled_tokens
                 if self.requests[req_id].dsa_compact_allocated
             }
+        if self._preload_manager is not None:
+            get_boundary = self._preload_manager.get_preload_boundary
+            scheduler_output.dsa_preload_boundaries = {
+                req_id: boundary
+                for req_id in scheduler_output.num_scheduled_tokens
+                if self.requests[req_id].dsa_compact_allocated
+                and (boundary := get_boundary(req_id)) is not None
+            } or None
         errors = self.__dict__.pop("_dsa_admission_errors", None)
         if errors:
             # Bind errors to this exact step so an older async output cannot
@@ -2972,7 +2982,11 @@ class Scheduler(SchedulerInterface):
                 # No valid computed tokens, release allocated blocks.
                 # There may be a local cache hit on retry.
                 self.kv_cache_manager.free(request)
-                if self._dsa_dcp:
+                if (
+                    self._dsa_dcp
+                    or getattr(request, "dsa_preload_offset", None) is not None
+                ):
+                    request.dsa_preload_offset = None
                     # The next allocation must carry its own table format.
                     request.dsa_compact_allocated = False
 
@@ -3221,7 +3235,11 @@ class Scheduler(SchedulerInterface):
                 compact_invalid_ids = {
                     block_id
                     for group_block_ids in req_block_ids_per_group
-                    for block_id in group_block_ids[:req_num_computed_blocks]
+                    for block_id in (
+                        group_block_ids
+                        if getattr(request, "dsa_preload_offset", None) is not None
+                        else group_block_ids[:req_num_computed_blocks]
+                    )
                     if block_id > 0 and block_id in invalid_block_ids
                 }
                 if compact_invalid_ids:

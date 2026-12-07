@@ -48,6 +48,86 @@ def dsa_scratch_multiplier() -> int:
     return 2 if os.getenv("VLLM_ASCEND_SFA_PREFETCH_TYPE") == "3" else 1
 
 
+def dsa_scratch_tokens(query_capacity: int) -> int:
+    """Logical rows in the type-3 ring. Only physical allocations round to pages."""
+    if not query_capacity or dsa_scratch_multiplier() == 1:
+        return query_capacity
+    raw = os.getenv("VLLM_ASCEND_SFA_SCRATCH_TOKENS")
+    slots = 2 * query_capacity if raw is None else int(raw)
+    if not query_capacity <= slots <= 32768:
+        raise ValueError(
+            f"VLLM_ASCEND_SFA_SCRATCH_TOKENS must be in "
+            f"[{query_capacity}, 32768] for signed int16 slot indices, got {slots}"
+        )
+    return slots
+
+
+def dsa_preload_config() -> tuple[int, int] | None:
+    """Read the optional fixed-tail decode experiment at engine startup."""
+    if os.getenv("VLLM_ASCEND_SFA_PRELOAD", "0") == "0":
+        return None
+    if dsa_decode_prefetch_type() != 3 or os.environ["VLLM_ASCEND_SFA_PRELOAD"] != "1":
+        raise ValueError(
+            "VLLM_ASCEND_SFA_PRELOAD=1 requires VLLM_ASCEND_SFA_PREFETCH_TYPE=3"
+        )
+    preload = int(os.getenv("VLLM_ASCEND_SFA_PRELOAD_TOKENS", "8192"))
+    decode = int(os.getenv("VLLM_ASCEND_SFA_PRELOAD_MAX_DECODE", "256"))
+    if min(preload, decode) < 1:
+        raise ValueError("SFA preload and maximum decode tokens must both be positive")
+    return preload, decode
+
+
+@dataclass(frozen=True, slots=True)
+class DSAPreloadLayout:
+    """Physical ring and tail addressed by one token-coordinate page table."""
+
+    ring_blocks: int
+    live_shift: int
+    tail_column: int
+    resident_blocks: int
+    end_token: int
+    on_device_offset: int
+
+    @classmethod
+    def for_prompt(cls, prompt: int, offset: int, decode: int, ring_blocks: int,
+                   block_span: int, blocks_per_bundle: int, live_origin: int):
+        if (
+            not 0 <= offset < prompt
+            or min(decode, ring_blocks, block_span, blocks_per_bundle) <= 0
+        ):
+            raise ValueError("Invalid fixed-tail KV reservation")
+        # DCP already has its own shifted local table. On one rank preserve
+        # original token coordinates whenever they clear the scratch pages.
+        shift = 0 if live_origin else max(0, ring_blocks * block_span - offset)
+        first = (offset + shift) // block_span
+        end = _cdiv(prompt + decode + shift, block_span)
+        count = _cdiv(ring_blocks + end - first, blocks_per_bundle) * blocks_per_bundle
+        return cls(
+            ring_blocks, shift, live_origin + first, count, prompt + decode, offset
+        )
+
+    def extra_blocks(
+        self, tokens: int, block_span: int, table_columns: int, bundle: int
+    ) -> int:
+        if tokens <= self.end_token:
+            return 0
+        origin = (
+            self.tail_column - (self.on_device_offset + self.live_shift) // block_span
+        )
+        missing = origin + _cdiv(tokens + self.live_shift, block_span) - table_columns
+        return _cdiv(max(0, missing), bundle) * bundle
+
+    @property
+    def planner_boundary(self) -> int:
+        # Negative values occur only for an overlapping ordinary (non-DCP)
+        # request. Both fields fit in int32 because ring slots use int16.
+        if self.live_shift:
+            if self.on_device_offset >= 32768 or self.live_shift > 65535:
+                raise ValueError("Preload offset exceeds the encoded ring geometry")
+            return ~((self.live_shift << 15) | self.on_device_offset)
+        return self.on_device_offset
+
+
 def dsa_scratch_blocks_for_topk(
     index_topk: int,
     block_size: int,
@@ -67,7 +147,7 @@ def dsa_scratch_blocks_for_topk(
             f"index_topk={index_topk}, block_size={block_size}. Configure "
             "index_topk to N * block_size."
         )
-    return dsa_scratch_multiplier() * num_rows * index_topk // block_size
+    return _cdiv(dsa_scratch_tokens(num_rows * index_topk), block_size)
 
 
 def paired_bank_indexer_block_map(bundle_slots: int) -> tuple[int, ...]:

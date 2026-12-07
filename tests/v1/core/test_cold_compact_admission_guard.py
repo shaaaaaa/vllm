@@ -66,6 +66,7 @@ class Queue(list):
 def _scheduler(capacity=100, length=1000):
     scope = _runtime()
     obj = scope['Scheduler']()
+    obj._preload_manager = None
     obj._dsa_dense_request_capacity = capacity
     obj._dsa_dcp = False
     obj._log_request_transition = Mock()
@@ -343,21 +344,36 @@ def test_skipped_waiting_head_is_removed_by_existing_finish_api():
 
 @pytest.mark.parametrize('hit', [0, 500, 999, 1000])
 def test_real_lmcache_initial_compact_predicate_requires_full_prefix(hit):
-    path = ROOT.parent / 'LMCache-NPU/lmcache/integration/vllm/vllm_v1_adapter.py'
+    suffix = 'lmcache/integration/vllm/vllm_v1_adapter.py'
+    path = next(ROOT.parent / name / suffix for name in ('LMCache', 'LMCache-NPU')
+                if (ROOT.parent / name / suffix).is_file())
     tree = ast.parse(path.read_text(encoding='utf-8'))
     assignments = [node for node in ast.walk(tree) if isinstance(node, ast.Assign)
                    and any(isinstance(t, ast.Name) and t.id == 'dsa_cold_compact_load' for t in node.targets)]
     expression = next(node for node in assignments if isinstance(node.value, ast.BoolOp))
     resident = next(node for node in ast.walk(tree) if isinstance(node, ast.Assign)
                     and any(isinstance(t, ast.Name) and t.id == 'resident_cold_load' for t in node.targets))
-    scope = dict(self=NS(supports_dsa_cold_compact_load=lambda: True,
-                        config=NS(pd_role='receiver'),
-                        _block_size=128, _dsa_scratch_capacity=128, _dsa_kv_policy_threshold=128),
-        num_computed_tokens=0, full_request_hit=hit == 1000, full_resumed_query_hit=False,
-        need_to_allocate=hit - int(hit == 1000), num_external_hit_tokens=hit,
-        compact_remap_frontier=hit - int(hit == 1000), resumed=False, query_scope='all_tokens',
-        request=NS(num_preemptions=0, num_tokens=1000), request_prompt_tokens=1000,
-        cdiv=lambda value, divisor: (value + divisor - 1) // divisor)
+    scope = dict(
+        self=NS(
+            supports_dsa_cold_compact_load=lambda: True,
+            config=NS(pd_role="receiver"),
+            _block_size=128,
+            _dsa_scratch_capacity=128,
+            _dsa_kv_policy_threshold=128,
+        ),
+        num_computed_tokens=0,
+        full_request_hit=hit == 1000,
+        full_resumed_query_hit=False,
+        need_to_allocate=hit - int(hit == 1000),
+        num_external_hit_tokens=hit,
+        compact_remap_frontier=hit - int(hit == 1000),
+        preload_offset=None,
+        resumed=False,
+        query_scope="all_tokens",
+        request=NS(num_preemptions=0, num_tokens=1000),
+        request_prompt_tokens=1000,
+        cdiv=lambda value, divisor: (value + divisor - 1) // divisor,
+    )
     exec(compile(ast.Module(body=[resident, expression], type_ignores=[]), str(path), 'exec'), scope)
     assert scope['dsa_cold_compact_load'] is (hit == 1000)
 

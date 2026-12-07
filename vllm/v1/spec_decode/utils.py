@@ -232,6 +232,7 @@ def compute_new_slot_mapping(
     block_size: int,
     num_new_tokens: int,
     max_model_len: int,
+    slot_position_shifts: torch.Tensor | None = None,
 ):
     batch_size, n_blocks_per_req = cad.block_table_tensor.shape
     req_indices = torch.arange(batch_size, device=cad.query_start_loc.device)
@@ -243,6 +244,13 @@ def compute_new_slot_mapping(
     # Clamp the positions to prevent an out-of-bounds error when indexing
     # into block_table_tensor.
     clamped_positions = torch.clamp(new_positions, max=max_model_len - 1)
+    if slot_position_shifts is not None:
+        # Rejection and length limits use token positions. Only KV addressing
+        # follows the per-request offset of an adjacent resident tail.
+        clamped_positions = torch.clamp(
+            clamped_positions + slot_position_shifts[req_indices],
+            max=n_blocks_per_req * block_size - 1,
+        )
     block_table_indices = (
         req_indices * n_blocks_per_req + clamped_positions // block_size
     )
