@@ -27,6 +27,19 @@ def test_scratch_limits_and_preload_defaults(monkeypatch):
     assert dsa_scratch_tokens(4096) == 4096
 
 
+@pytest.mark.parametrize("prefetch_type", ["0", "1", "2", None])
+def test_non_ring_prefetch_ignores_preload(monkeypatch, prefetch_type):
+    if prefetch_type is None:
+        monkeypatch.delenv("VLLM_ASCEND_SFA_PREFETCH_TYPE", raising=False)
+        monkeypatch.setenv("VLLM_ASCEND_SFA_PREFETCH_HOST_DMA", "1")
+    else:
+        monkeypatch.setenv("VLLM_ASCEND_SFA_PREFETCH_TYPE", prefetch_type)
+    monkeypatch.setenv("VLLM_ASCEND_SFA_PRELOAD", "1")
+    monkeypatch.setenv("VLLM_ASCEND_SFA_PRELOAD_TOKENS", "unused")
+    monkeypatch.setenv("VLLM_ASCEND_SFA_PRELOAD_MAX_DECODE", "unused")
+    assert dsa_preload_config() is None
+
+
 @pytest.mark.parametrize("ring", [4096, 4113, 6144, 8192, 10003])
 @pytest.mark.parametrize("prompt", [1, 127, 8192, 16000, 16384, 24576])
 @pytest.mark.parametrize("world", [1, 4])

@@ -63,13 +63,12 @@ def dsa_scratch_tokens(query_capacity: int) -> int:
 
 
 def dsa_preload_config() -> tuple[int, int] | None:
-    """Read the optional fixed-tail decode experiment at engine startup."""
-    if os.getenv("VLLM_ASCEND_SFA_PRELOAD", "0") == "0":
+    """Read the fixed-tail preload settings for type 3 at engine startup."""
+    enabled = os.getenv("VLLM_ASCEND_SFA_PRELOAD", "0")
+    if enabled == "0" or dsa_decode_prefetch_type() != 3:
         return None
-    if dsa_decode_prefetch_type() != 3 or os.environ["VLLM_ASCEND_SFA_PRELOAD"] != "1":
-        raise ValueError(
-            "VLLM_ASCEND_SFA_PRELOAD=1 requires VLLM_ASCEND_SFA_PREFETCH_TYPE=3"
-        )
+    if enabled != "1":
+        raise ValueError("VLLM_ASCEND_SFA_PRELOAD must be 0 or 1")
     preload = int(os.getenv("VLLM_ASCEND_SFA_PRELOAD_TOKENS", "8192"))
     decode = int(os.getenv("VLLM_ASCEND_SFA_PRELOAD_MAX_DECODE", "256"))
     if min(preload, decode) < 1:
