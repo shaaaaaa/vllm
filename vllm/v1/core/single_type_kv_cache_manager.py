@@ -585,7 +585,8 @@ class DSALatentManager(FullAttentionManager):
         num_tokens_main_model: int,
         force_compact: bool = False,
         released_blocks: int = 0,
-    ) -> list[int]:
+        allocated_ring: bool = False,
+    ) -> Sequence[int]:
         """Return physical latent rows required by the current allocation.
 
         During compact decode, the first rows are sparse-retrieval scratch and
@@ -598,12 +599,12 @@ class DSALatentManager(FullAttentionManager):
             cdiv(num_tokens, self.block_size)
         )
         offset = self._dcp_compact_block_offset()
+        scratch_end = offset or self._round_up_to_bundle(self.scratch_blocks)
         if not force_compact and num_tokens_main_model <= prefix_tokens:
             # External lookup/load failed: dense prefill needs a contiguous
             # latent prefix. Grow it chunk by chunk as scheduling progresses.
-            return list(range(offset + required_blocks))
+            return range(scratch_end if allocated_ring else 0, offset + required_blocks)
 
-        scratch_end = offset or self._round_up_to_bundle(self.scratch_blocks)
         if (
             not self.ring_scratch
             and not offset
@@ -623,9 +624,10 @@ class DSALatentManager(FullAttentionManager):
             tail_start = min(
                 tail_start, self._round_down_to_bundle(final_prompt_idx)
             )
-        return list(range(scratch_end)) + list(
-            range(max(scratch_end, offset + tail_start), offset + required_blocks)
-        )
+        tail = range(max(scratch_end, offset + tail_start), offset + required_blocks)
+        # A committed ring owns every block in its prefix until free(). Only
+        # live tail blocks can be missing, including after a window release.
+        return tail if allocated_ring else list(range(scratch_end)) + list(tail)
 
     def _get_num_missing_blocks(
         self,
@@ -647,7 +649,7 @@ class DSALatentManager(FullAttentionManager):
         num_tokens_main_model: int,
     ) -> int:
         """Admission cost for an initial complete external DSA hit."""
-        if self._dcp_compact_block_offset():
+        if self.ring_scratch or self._dcp_compact_block_offset():
             # A capacity probe can fail. Only allocation establishes a shifted table.
             total_computed_tokens = self._compact_external_prefix_tokens.get(
                 request_id, total_computed_tokens
@@ -660,6 +662,7 @@ class DSALatentManager(FullAttentionManager):
             num_tokens,
             num_tokens_main_model,
             force_compact=True,
+            allocated_ring=self.ring_scratch and self.is_compact_external(request_id),
         )
         return self._get_num_missing_blocks(
             request_id, required_indices
@@ -692,6 +695,7 @@ class DSALatentManager(FullAttentionManager):
             released_blocks=self._compact_external_released_blocks.get(
                 request_id, 0
             ),
+            allocated_ring=self.ring_scratch,
         )
         return self._get_num_missing_blocks(
             request_id, required_indices
@@ -773,6 +777,7 @@ class DSALatentManager(FullAttentionManager):
             released_blocks=self._compact_external_released_blocks.get(
                 request_id, 0
             ),
+            allocated_ring=self.ring_scratch,
         )
         req_blocks = self.req_to_blocks[request_id]
         if required_indices:

@@ -9,7 +9,7 @@ from types import SimpleNamespace as NS
 import pytest
 
 
-def manager(dcp_size=1):
+def manager(dcp_size=1, *, ring=False):
     path = (
         Path(__file__).resolve().parents[3]
         / "vllm/v1/core/single_type_kv_cache_manager.py"
@@ -25,24 +25,33 @@ def manager(dcp_size=1):
         "_round_up_to_bundle",
         "_round_down_to_bundle",
         "_dcp_compact_block_offset",
+        "_initial_scratch_blocks",
         "is_compact_external",
         "_compact_required_indices",
         "_get_num_missing_blocks",
         "get_num_blocks_to_allocate_compact_external",
+        "get_num_blocks_to_allocate",
         "allocate_new_computed_blocks_compact_external",
         "_allocate_compact_request_blocks",
         "allocate_new_blocks_compact_external",
         "remove_saved_decode_window_blocks",
+        "free",
     }
-    cls.bases = []
+    base = next(
+        n for n in tree.body if getattr(n, "name", None) == "SingleTypeKVCacheManager"
+    )
+    base.bases = []
+    base.body = [n for n in base.body if getattr(n, "name", None) == "free"]
+    cls.bases = [ast.Name(id=base.name, ctx=ast.Load())]
     cls.body = [
         n for n in cls.body if isinstance(n, ast.FunctionDef) and n.name in names
     ]
     module = ast.parse("from __future__ import annotations")
-    module.body.append(cls)
+    module.body.extend((base, cls))
     ns = dict(
         cdiv=lambda a, b: (a + b - 1) // b,
         logger=NS(info=lambda *a: None),
+        SERVING_PERF_DETAILED=False,
         _decode_window_save_window_size=lambda: 0,
         _mtp_dw_event=lambda *args, **kwargs: None,
     )
@@ -50,7 +59,7 @@ def manager(dcp_size=1):
     instance = ns[cls.name]()
     issued = []
 
-    def allocate(count):
+    def allocate(count, *, contiguous=False):
         blocks = [NS(block_id=len(issued) + i + 1, is_null=False) for i in range(count)]
         issued.extend(blocks)
         return blocks
@@ -60,7 +69,8 @@ def manager(dcp_size=1):
     )
     instance.kv_cache_spec = NS(dsa_dcp_size=dcp_size if dcp_size > 1 else None)
     instance.block_size = 128 * dcp_size
-    instance.scratch_blocks = 32
+    instance.scratch_blocks = 64 if ring else 32
+    instance.ring_scratch = ring
     instance._null_block = NS(block_id=0, is_null=True)
     instance._compact_external_prefix_tokens = {}
     instance._compact_external_released_blocks = {}
@@ -127,3 +137,55 @@ def test_dcp_scratch_and_live_allocations_are_disjoint(dcp_size):
     assert allocator.remove_saved_decode_window_blocks("r", length - 1) == 2
     assert blocks[:32] == scratch and blocks[live_block_index] == live_block
     assert all(not block.is_null for block in freed)
+
+
+@pytest.mark.parametrize("dcp_size", [1, 4])
+def test_committed_ring_checks_only_tail_in_decode_and_dense_fallback(dcp_size):
+    a, issued = manager(dcp_size, ring=True)
+    prefix = 96 * a.block_size
+
+    def probe():
+        return a.get_num_blocks_to_allocate_compact_external(
+            "r", prefix + 1, [], prefix, prefix + 1
+        )
+
+    budget = probe()
+    assert budget == probe() and not a.is_compact_external("r")
+    a.allocate_new_computed_blocks_compact_external("r", [], 0, prefix)
+    a.allocate_new_blocks_compact_external("r", prefix + 1, prefix + 1)
+    assert budget == len(issued)
+    scratch = a.req_to_blocks["r"][: a.scratch_blocks]
+    assert [b.block_id for b in scratch] == list(range(1, a.scratch_blocks + 1))
+
+    class TailOnly(list):
+        def __getitem__(self, i):
+            if isinstance(i, int):
+                assert i >= a.scratch_blocks, "already owned ring was rescanned"
+            return super().__getitem__(i)
+
+    blocks = a.req_to_blocks["r"] = TailOnly(a.req_to_blocks["r"])
+    assert probe() == 0
+    assert a.get_num_blocks_to_allocate("r", prefix + 1, [], prefix, prefix + 1) == 0
+    assert a._allocate_compact_request_blocks("r", prefix + 1, prefix + 1) == []
+    grown = prefix + 4 * a.block_size
+    needed = a.get_num_blocks_to_allocate("r", grown, [], prefix, grown)
+    assert needed == 2
+    assert len(a._allocate_compact_request_blocks("r", grown, grown)) == needed
+    # A failed external load can resume dense prefill. It must fill every hole
+    # in the requested prefix outside the ring, including with a DCP offset.
+    required = a.get_num_blocks_to_allocate("r", prefix, [], 0, prefix)
+    assert required > 0
+    assert len(a._allocate_compact_request_blocks("r", prefix, prefix)) == required
+    assert all(not block.is_null for block in blocks)
+    assert blocks[: a.scratch_blocks] == scratch
+    released = []
+    a.block_pool.free_blocks = released.extend
+    a.remove_saved_decode_window_blocks("r", prefix)
+    assert released and blocks[: a.scratch_blocks] == scratch
+    assert a.get_num_blocks_to_allocate("r", grown, [], prefix, grown) == 0
+    a.free("r")
+    assert not a.is_compact_external("r") and probe() == budget
+    a.allocate_new_computed_blocks_compact_external("r", [], 0, prefix)
+    assert [b.block_id for b in a.req_to_blocks["r"][: a.scratch_blocks]] != [
+        b.block_id for b in scratch
+    ]
