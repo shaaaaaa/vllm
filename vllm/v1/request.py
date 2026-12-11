@@ -130,7 +130,6 @@ class Request:
     bootstrap_final_hidden: dict[str, Any] | None = None
     bootstrap_sample_pending = False
     dsa_compact_allocated = False
-    dsa_preload_offset: int | None = None
     captured_final_hidden: dict[str, Any] | None = None
     final_hidden_prompt_fingerprint: str | None = None
 

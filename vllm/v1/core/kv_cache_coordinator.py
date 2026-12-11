@@ -15,7 +15,6 @@ from vllm.v1.core.dsa_shared_pool import (
     PrefillLayerBundlePool,
     dsa_block_pool_index,
     dsa_scratch_blocks_for_topk,
-    dsa_preload_config,
     dsa_scratch_multiplier,
     DSAResidentBlockLayout,
     dsa_group_block_layout,
@@ -219,7 +218,6 @@ class KVCacheCoordinator(ABC):
             for i, kv_cache_group in enumerate(self.kv_cache_config.kv_cache_groups)
         )
         self._ring_managers: list[DSALatentManager] = []
-        self.preload_manager = None
         if (
             self.use_per_group_block_pools or self.use_dsa_shared_block_pool
         ) and self.kv_cache_config.dsa_index_topk is not None:
@@ -240,9 +238,6 @@ class KVCacheCoordinator(ABC):
                     manager.ring_scratch = dsa_scratch_multiplier() == 2
                     if manager.ring_scratch:
                         self._ring_managers.append(manager)
-                        manager.preload = dsa_preload_config()
-                        if manager.preload is not None:
-                            self.preload_manager = manager
                     logger.info(
                         "DSA latent scratch blocks: topk=%d spec_tokens=%d "
                         "rows=%d block_size=%d scratch_blocks=%d.",

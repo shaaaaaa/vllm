@@ -423,8 +423,6 @@ class KVCacheManager:
             num_prompt_tokens=request.num_prompt_tokens,
         )
 
-        if dsa_compact_external_load and self.coordinator.preload_manager is not None:
-            self.coordinator.preload_manager.prepare_preload(request)
         if not self.coordinator.has_enough_free_blocks(
             request_id=request.request_id,
             num_tokens=num_tokens_need_slot,

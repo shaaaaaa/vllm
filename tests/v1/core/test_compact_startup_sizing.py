@@ -81,12 +81,6 @@ def actual_manager(bundle_width, dcp_size=1):
         "_round_down_to_bundle",
         "_dcp_compact_block_offset",
         "_compact_required_indices",
-        "allocate_new_computed_blocks_compact_external",
-        "_allocate_compact_request_blocks",
-        "new_ring_blocks",
-        "_extra_preload_blocks",
-        "prepare_preload",
-        "get_preload_boundary",
     }
     module = ast.parse("from __future__ import annotations\nclass Manager: pass")
     module.body[1].body = [
@@ -101,53 +95,6 @@ def actual_manager(bundle_width, dcp_size=1):
     manager.scratch_blocks = 32
     manager.ring_scratch = False
     return manager
-
-
-@pytest.mark.parametrize("world", [1, 4])
-@pytest.mark.parametrize("cutoff", [0, 7808, 8192])
-def test_preloaded_request_reserves_once_and_uses_fixed_pages(world, cutoff):
-    manager = actual_manager(2, world)
-    manager.ring_scratch, manager.scratch_blocks, manager.preload = (
-        True,
-        64,
-        (8192, 256),
-    )
-    manager.req_to_blocks, manager.num_cached_block, manager._preloaded = (
-        {"r": []},
-        {},
-        {},
-    )
-    (
-        manager._compact_external_prefix_tokens,
-        manager._compact_external_released_blocks,
-    ) = {}, {}
-    manager._null_block = 0
-    calls = []
-
-    def allocate(count, *, contiguous=False):
-        calls.append((count, contiguous))
-        return list(range(10, 10 + count))
-
-    manager.block_pool.get_new_blocks = allocate
-    prompt = cutoff + 8192
-    request = NS(request_id="r", num_prompt_tokens=prompt, dsa_preload_offset=cutoff)
-    manager.prepare_preload(request)
-    reserved = manager.new_ring_blocks("r", compact=True)
-    manager.allocate_new_computed_blocks_compact_external("r", [], 0, prompt - 1)
-    assert calls == [(reserved, True)]
-    page_table = manager.req_to_blocks["r"]
-    assert [p for p in page_table if p] == list(range(10, 10 + reserved))
-    layout = manager._preloaded["r"]
-    assert page_table[layout.tail_column] == 10 + layout.ring_blocks
-    assert manager.get_preload_boundary("r") == layout.planner_boundary
-    for step in (1, 128, 256):
-        manager.prepare_preload(request)
-        assert manager.new_ring_blocks("r", compact=True) == 0
-        assert (
-            manager._allocate_compact_request_blocks("r", prompt + step, prompt + step)
-            == []
-        )
-    assert calls == [(reserved, True)]
 
 
 @pytest.mark.parametrize("dcp_size", [1, 4])
@@ -342,3 +289,20 @@ def test_compact_auto_fit_keeps_budget_boundary_monotonic(api):
     assert ns["_max_memory_usage_bytes_from_groups"](config, groups) < needed
     config.model_config.max_model_len += 1
     assert ns["_max_memory_usage_bytes_from_groups"](config, groups) == needed
+
+
+def test_configurable_ring_scratch_capacity(monkeypatch):
+    from vllm.v1.core.dsa_shared_pool import dsa_scratch_tokens
+
+    monkeypatch.setenv("VLLM_ASCEND_SFA_PREFETCH_TYPE", "3")
+    monkeypatch.delenv("VLLM_ASCEND_SFA_SCRATCH_TOKENS", raising=False)
+    assert dsa_scratch_tokens(4096) == 8192
+    for n in (4096, 4113, 6144, 8192, 10003, 32768):
+        monkeypatch.setenv("VLLM_ASCEND_SFA_SCRATCH_TOKENS", str(n))
+        assert dsa_scratch_tokens(4096) == n
+    for n in (4095, 32769):
+        monkeypatch.setenv("VLLM_ASCEND_SFA_SCRATCH_TOKENS", str(n))
+        with pytest.raises(ValueError, match="SCRATCH_TOKENS"):
+            dsa_scratch_tokens(4096)
+    monkeypatch.setenv("VLLM_ASCEND_SFA_PREFETCH_TYPE", "0")
+    assert dsa_scratch_tokens(4096) == 4096

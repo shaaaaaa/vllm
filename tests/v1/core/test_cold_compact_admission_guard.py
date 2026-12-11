@@ -66,7 +66,6 @@ class Queue(list):
 def _scheduler(capacity=100, length=1000):
     scope = _runtime()
     obj = scope['Scheduler']()
-    obj._preload_manager = None
     obj._dsa_dense_request_capacity = capacity
     obj._dsa_dcp = False
     obj._log_request_transition = Mock()
@@ -367,7 +366,6 @@ def test_real_lmcache_initial_compact_predicate_requires_full_prefix(hit):
         need_to_allocate=hit - int(hit == 1000),
         num_external_hit_tokens=hit,
         compact_remap_frontier=hit - int(hit == 1000),
-        preload_offset=None,
         resumed=False,
         query_scope="all_tokens",
         request=NS(num_preemptions=0, num_tokens=1000),

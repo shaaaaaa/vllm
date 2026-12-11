@@ -73,7 +73,6 @@ def manager(dcp_size=1, *, ring=False, bundle_width=2):
     instance.block_size = 128 * dcp_size
     instance.scratch_blocks = 64 if ring else 32
     instance.ring_scratch = ring
-    instance.preload = instance._pending_preload = None
     instance._null_block = NS(block_id=0, is_null=True)
     instance._compact_external_prefix_tokens = {}
     instance._compact_external_released_blocks = {}

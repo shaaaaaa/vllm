@@ -35,8 +35,6 @@ def utilities(api, prefill):
         DSAResidentBlockLayout=api.DSAResidentBlockLayout,
         dsa_scratch_multiplier=api.dsa_scratch_multiplier,
         dsa_scratch_tokens=api.dsa_scratch_tokens,
-        dsa_preload_config=api.dsa_preload_config,
-        DSAPreloadLayout=api.DSAPreloadLayout,
         dsa_two_groups_enabled=lambda: True,
         dsa_shared_pool_enabled=lambda: True,
         layerwise_prefill_p_node_enabled=lambda: prefill,

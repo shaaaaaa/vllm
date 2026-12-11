@@ -20,8 +20,6 @@ from vllm.utils.math_utils import cdiv
 from vllm.utils.mem_utils import format_gib
 from vllm.v1.core.dsa_shared_pool import (
     DSABlockAllocationMode,
-    DSAPreloadLayout,
-    dsa_preload_config,
     dsa_scratch_multiplier,
     dsa_scratch_tokens,
     DSAResidentBlockLayout,
@@ -899,28 +897,6 @@ def _dsa_compact_startup_bundles(
     if latent_dcp_size == 1 and dsa_scratch_multiplier() == 2:
         dense_latent = max(dense_latent, scratch_tokens)
     required = cdiv(dense_latent, latent_tokens) + cdiv(dense_end, indexer_tokens)
-    preload = dsa_preload_config()
-    if preload is not None:
-        window, decode = preload
-        span = latent_block_size * latent_dcp_size
-        ring = cdiv(scratch_tokens, latent_block_size)
-        origin = (
-            cdiv(ring, layout.latent_blocks_per_bundle)
-            * layout.latent_blocks_per_bundle
-            if latent_dcp_size > 1
-            else 0
-        )
-        # Test both the maximum prompt and the largest partially occupied first
-        # page. Bounds at most one extra page for all smaller prompt alignments.
-        for n in (max_tokens, max_tokens - (max_tokens - window - (span - 1)) % span):
-            if n > 0:
-                tail = DSAPreloadLayout.for_prompt(n, max(0, n - window), decode,
-                    origin or ring, span, layout.latent_blocks_per_bundle, origin)
-                required = max(
-                    required,
-                    tail.resident_blocks // layout.latent_blocks_per_bundle
-                    + cdiv(n, indexer_tokens),
-                )
     if max_tokens <= dense_end:
         return required
     scratch = cdiv(scratch_tokens, latent_slots)

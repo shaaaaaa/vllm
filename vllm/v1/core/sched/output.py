@@ -265,9 +265,6 @@ class SchedulerOutput:
 
     # Rows whose latent tables begin with the DCP resident scratch prefix.
     dsa_dcp_compact_req_ids: set[str] | None = None
-    # Fixed external-history cutoff, plus a live-address shift for overlapping
-    # ordinary requests. Derived only from successfully allocated cold tails.
-    dsa_preload_boundaries: dict[str, int] | None = None
 
     # P-side requests whose final prompt hidden state should be returned to the
     # scheduler after this step.
