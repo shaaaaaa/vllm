@@ -179,6 +179,8 @@ class DSAResidentBundle:
     # (registered layer, bytes in one page of each of its cache tensors)
     latent_pages: tuple[tuple[str, tuple[int, ...]], ...]
     indexer_pages: tuple[tuple[str, tuple[int, ...]], ...]
+    # Width of the original unquantized indexer key page used for sharing K/PE.
+    logical_indexer_page_bytes: int = 0
 
     @classmethod
     def from_groups(cls, latent: Any, indexer: Any) -> "DSAResidentBundle":
@@ -232,6 +234,7 @@ class DSAResidentBundle:
                 )
                 for name in indexer.layer_names
             ),
+            float_page[0],
         )
 
     @cached_property
@@ -244,26 +247,24 @@ class DSAResidentBundle:
 
     @cached_property
     def bundle_bytes(self) -> int:
-        return max(self.latent_block_bytes, self.indexer_block_bytes)
+        latent_width = self.blocks_per_bundle(DSASharedBlockOwner.LATENT)
+        return latent_width * self.latent_block_bytes
 
     def blocks_per_bundle(self, owner: DSASharedBlockOwner) -> int:
         if owner == DSASharedBlockOwner.LATENT:
-            return self.bundle_bytes // self.latent_block_bytes
+            return 2
         if owner == DSASharedBlockOwner.INDEXER:
             return len(next(iter(self.indexer_placement.values()))[0][1])
         raise ValueError(f"Invalid decoder bundle owner {owner}")
 
     @cached_property
-    def donor_planes(self) -> tuple[tuple[str | None, int, int], ...]:
-        latent_width = self.bundle_bytes // self.latent_block_bytes
+    def donor_planes(self) -> tuple[tuple[str, int, int], ...]:
+        latent_width = self.blocks_per_bundle(DSASharedBlockOwner.LATENT)
         planes = [
             (name, field, size * latent_width)
             for name, sizes in self.latent_pages
             for field, size in enumerate(sizes)
         ]
-        spare = self.bundle_bytes % self.latent_block_bytes
-        if spare:
-            planes.append((None, 0, spare))
         # Largest native pages first, so each plane is page aligned even when
         # the number of bundles (including padding) is odd.
         planes.sort(key=lambda entry: -entry[2])
@@ -271,38 +272,61 @@ class DSAResidentBundle:
 
     @cached_property
     def indexer_placement(self):
-        fields = [
-            (size, name, field)
-            for name, sizes in self.indexer_pages
-            for field, size in enumerate(sizes)
-        ]
-        fields.sort(key=lambda entry: -entry[0])
-        widths = [width for _, _, width in self.donor_planes]
-        # One native PA page must fit wholly in a donor. Common DSA page sizes
-        # are nested powers of two. Narrow PE donors may be unusable for BF16.
-        capacity = self.bundle_bytes // self.indexer_block_bytes
-        for size in {size for size, _, _ in fields}:
-            demand = sum(p for p, _, _ in fields if p >= size)
-            usable = sum(w for w in widths if w % size == 0)
-            capacity = min(capacity, usable // demand)
-        if capacity < 1:
-            raise ValueError("Registered indexer pages do not fit in a decoder bundle")
-        used = [0] * len(widths)
-        layers = {n: [None] * len(sizes) for n, sizes in self.indexer_pages}
-        for size, name, field in fields:
-            positions = []
-            for donor, width in enumerate(widths):
-                if width % size or used[donor] % size:
-                    continue
-                count = min((width - used[donor]) // size, capacity - len(positions))
-                positions.extend((donor, used[donor] + i * size) for i in range(count))
-                used[donor] += count * size
-                if len(positions) == capacity:
-                    break
-            if len(positions) != capacity:
-                raise ValueError(f"Unaligned native indexer geometry for {name}")
-            layers[name][field] = size, tuple(positions)
-        return {name: tuple(fields) for name, fields in layers.items()}
+        """Map a group of indexer children to one donor layer per indexer layer."""
+        layer_count = len(self.indexer_pages)
+        band_count = len(self.latent_pages) // layer_count
+        if not band_count:
+            raise ValueError(
+                "A decoder bundle needs one latent layer per indexer layer"
+            )
+
+        # One band retains the old key layout: the first children occupy K
+        # consecutively and the remaining children occupy PE consecutively.
+        shapes = {sizes for _, sizes in self.indexer_pages}
+        slot_bytes = max(self.logical_indexer_page_bytes, max(map(sum, shapes)))
+        native_sizes = {size for sizes in shapes for size in sizes}
+        latent_width = self.blocks_per_bundle(DSASharedBlockOwner.LATENT)
+        widths = tuple(latent_width * size for size in self.latent_pages[0][1])
+        counts = tuple(
+            width // slot_bytes if all(width % s == 0 for s in native_sizes) else 0
+            for width in widths
+        )
+        if not any(counts):
+            raise ValueError("Registered indexer pages do not fit in a latent layer")
+        offsets = {
+            sizes: self._indexer_band_offsets(sizes, counts) for sizes in shapes
+        }
+        donors = {
+            (name, plane): i for i, (name, plane, _) in enumerate(self.donor_planes)
+        }
+        layers = {}
+        for j, (name, sizes) in enumerate(self.indexer_pages):
+            donor_layers = self.latent_pages[j : band_count * layer_count : layer_count]
+            layers[name] = tuple(
+                (
+                    size,
+                    tuple(
+                        (donors[latent_name, plane], start)
+                        for latent_name, _ in donor_layers
+                        for plane, start in field_offsets
+                    ),
+                )
+                for size, field_offsets in zip(sizes, offsets[sizes], strict=True)
+            )
+        return layers
+
+    @staticmethod
+    def _indexer_band_offsets(sizes: tuple[int, ...], counts: tuple[int, ...]):
+        # Both native tensors retain the same K/PE split. In a C8 donor
+        # the keys are consecutive, followed by their consecutive scales.
+        positions: list[list[tuple[int, int]]] = [[] for _ in sizes]
+        for plane, count in enumerate(counts):
+            end = 0
+            for size, locations in zip(sizes, positions, strict=True):
+                start = _cdiv(end, size) * size
+                locations.extend((plane, start + i * size) for i in range(count))
+                end = start + count * size
+        return positions
 
 
 @dataclass(frozen=True)
@@ -354,12 +378,11 @@ class DSAResidentBlockLayout:
         offsets = []
         offset = 0
         latent = {name: [None] * len(sizes) for name, sizes in model.latent_pages}
-        for name, field, width in model.donor_planes:
+        for name, plane, width in model.donor_planes:
             offsets.append(offset)
-            if name is not None:
-                latent[name][field] = DSAResidentPlane(
-                    offset, slots * self.latent_blocks_per_bundle, ()
-                )
+            latent[name][plane] = DSAResidentPlane(
+                offset, slots * self.latent_blocks_per_bundle, ()
+            )
             offset += slots * width
         if offset != slots * model.bundle_bytes:
             raise ValueError("Resident pool planes disagree with the HBM allocation")
@@ -394,7 +417,7 @@ class DSAResidentBlockLayout:
 class DSAResidentPlane(NamedTuple):
     offset: int
     physical_blocks: int
-    # For logical block parent * width + child, use base[child] + parent * stride[child].
+    # Address of logical child in parent: base[child] + parent * stride[child].
     addresses: tuple[tuple[int, int], ...]
 
 

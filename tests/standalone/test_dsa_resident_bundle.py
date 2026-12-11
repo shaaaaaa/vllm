@@ -52,13 +52,81 @@ def test_model_shape_and_precision_determine_capacity():
     actual = model(79, names, tuple(names[:16]))
     assert actual.latent_block_bytes == 91008 * 128
     assert actual.indexer_block_bytes == 3616 * 128
-    assert actual.bundle_bytes == 11649024
-    assert divmod(actual.bundle_bytes, actual.indexer_block_bytes) == (25, 77824)
+    assert actual.bundle_bytes == 23_298_048
+    assert actual.blocks_per_bundle(LATENT) == 2
+    assert actual.blocks_per_bundle(INDEXER) == 27
     other = model(32, names[::4], None, block=64, heads=2)
     assert other.latent_block_bytes == 32 * 1152 * 64 * 2
     assert other.indexer_block_bytes == 6 * 130 * 64 * 2
-    assert other.blocks_per_bundle(INDEXER) == 47
+    assert other.blocks_per_bundle(INDEXER) == 45
     assert model(32, names[::4], ()).indexer_block_bytes == 6 * 256 * 128
+
+
+@pytest.mark.parametrize("usable_parents", [2, 3])
+def test_glm_indexer_children_use_whole_pages_in_three_latent_bands(usable_parents):
+    layer_ids = [0, 1, 2, *range(6, 79, 4)]
+    names = [f"i{layer}" for layer in layer_ids]
+    spec = model(79, names, tuple(names[3:19]))
+    layout = pool.DSAResidentBlockLayout(spec, usable_parents)
+    latent, indexer = layout.physical_planes
+    assert len(names) == 22
+    for parent in range(usable_parents + 1):  # Include the padding parent.
+        for child in range(layout.indexer_blocks_per_bundle):
+            band, slot = divmod(child, 9)
+            donor_field = int(slot == 8)  # Eight children in K, one in PE.
+            for j, (name, sizes) in enumerate(spec.indexer_pages):
+                donor_name, donor_sizes = spec.latent_pages[22 * band + j]
+                donor_width = 2 * donor_sizes[donor_field]
+                donor_start = (
+                    latent[donor_name][donor_field].offset + parent * donor_width
+                )
+                key_size = sizes[0]
+                key_start = donor_start + (slot if slot < 8 else 0) * key_size
+                key = indexer[name][0]
+                base, stride = key.addresses[child]
+                assert key.offset + (base + parent * stride) * key_size == key_start
+                assert key_start + key_size <= donor_start + donor_width
+                if len(sizes) == 2:
+                    # Scale follows the full run of keys in the same donor.
+                    scale_size = sizes[1]
+                    count = 8 if slot < 8 else 1
+                    scale_start = donor_start + count * key_size
+                    scale_start += (slot if slot < 8 else 0) * scale_size
+                    scale = indexer[name][1]
+                    base, stride = scale.addresses[child]
+                    assert scale.offset + (base + parent * stride) * scale_size == (
+                        scale_start
+                    )
+                    assert scale_start + scale_size <= donor_start + donor_width
+
+
+def test_dma_boundaries_match_one_legacy_nine_page_bank():
+    legacy = pool.DSAPairedIndexerBlockLayout(
+        147456, 32768, 6, paired_indexer_banks=True, indexer_scale_page_size_bytes=256
+    )
+    old_blocks = []
+    for parent in range(1, 7):
+        blocks = legacy.block_ids_for_bundle(INDEXER, parent)
+        # The paired layout stores K for both banks, then PE for both banks.
+        old_blocks.extend((*blocks[:8], blocks[16]))
+    c8_map = pool.paired_bank_indexer_block_map(legacy.slot_count)
+    names = [f"i{i}" for i in range(22)]
+    layout = pool.DSAResidentBlockLayout(model(79, names, names[3:19]), 2)
+    width = layout.indexer_blocks_per_bundle
+
+    def consecutive(pages):
+        return [b == a + 1 for a, b in zip(pages, pages[1:])]
+
+    for fields in layout.physical_planes[1].values():
+        expected = [c8_map[b] for b in old_blocks] if len(fields) == 2 else old_blocks
+        for plane in fields:
+            new_pages = [
+                base + parent * stride
+                for parent in (1, 2)
+                for base, stride in plane.addresses
+            ]
+            assert len(new_pages) == 2 * width == len(expected)
+            assert consecutive(new_pages) == consecutive(expected)
 
 
 @pytest.mark.parametrize(
@@ -195,9 +263,10 @@ def test_scheduler_holds_parent_until_last_indexer_child_is_free():
     allocator = pool.DSASharedBundleAllocator(pool.DSAResidentBlockLayout(actual, 1))
     indexer = ns["DSASharedLogicalBlockPool"](allocator, INDEXER)
     latent = ns["DSASharedLogicalBlockPool"](allocator, LATENT)
-    pages = indexer.get_new_blocks(25)
+    pages = indexer.get_new_blocks(27)
+    assert [p.block_id for p in pages] == list(range(27, 54))
     indexer.free_blocks(pages[:-1])
     assert latent.get_num_free_blocks() == 0
     indexer.free_blocks(pages[-1:])
-    assert [p.block_id for p in latent.get_new_blocks(1)] == [1]
+    assert [p.block_id for p in latent.get_new_blocks(1)] == [2, 3]
     assert indexer.get_num_free_blocks() == 0
