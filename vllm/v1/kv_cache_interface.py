@@ -4,6 +4,7 @@
 import copy
 import os
 from dataclasses import dataclass, fields, replace
+from functools import cached_property
 from math import prod
 
 import torch
@@ -13,6 +14,7 @@ from vllm.config import VllmConfig
 from vllm.logger import init_logger
 from vllm.utils.math_utils import cdiv
 from vllm.utils.torch_utils import get_dtype_size
+from vllm.v1.core.dsa_shared_pool import DSAResidentBlockLayout, DSAResidentBundle
 
 logger = init_logger(__name__)
 
@@ -568,6 +570,34 @@ class KVCacheConfig:
 
     dsa_paired_bank_slots: int = 0
     """Worker-local paired-bank addressing; zero retains the legacy layout."""
+
+    @cached_property
+    def dsa_resident_bundle(self) -> DSAResidentBundle | None:
+        """Actual payload of the registered rank-local, unbundled MLA caches."""
+        if len(self.kv_cache_groups) != 2:
+            return None
+        widths = {
+            len(getattr(g.kv_cache_spec, "sparse_head_dim", None) or ()): g
+            for g in self.kv_cache_groups
+            if isinstance(g.kv_cache_spec, MLAAttentionSpec)
+        }
+        if widths.keys() != {1, 2}:
+            return None
+        return DSAResidentBundle.from_groups(widths[2], widths[1])
+
+    @cached_property
+    def dsa_resident_layout(self) -> DSAResidentBlockLayout | None:
+        if not any(
+            getattr(g.kv_cache_spec, "dsa_model_resident_pool", False)
+            for g in self.kv_cache_groups
+        ):
+            return None
+        model = self.dsa_resident_bundle
+        if model is None:
+            raise ValueError(
+                "Model-wide shared pool requires registered latent and indexer groups"
+            )
+        return DSAResidentBlockLayout(model, self.num_blocks)
 
     @property
     def has_mamba_layers(self) -> bool:

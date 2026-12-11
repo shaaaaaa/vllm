@@ -17,7 +17,8 @@ from vllm.v1.core.dsa_shared_pool import (
     dsa_scratch_blocks_for_topk,
     dsa_preload_config,
     dsa_scratch_multiplier,
-    dsa_shared_block_layout,
+    DSAResidentBlockLayout,
+    dsa_group_block_layout,
     layerwise_prefill_bank_count,
 )
 from vllm.v1.core.kv_cache_metrics import KVCacheMetricsCollector
@@ -131,9 +132,9 @@ class KVCacheCoordinator(ABC):
             )
             assert isinstance(latent_group.kv_cache_spec, MLAAttentionSpec)
             assert isinstance(indexer_group.kv_cache_spec, MLAAttentionSpec)
-            parent_layout = dsa_shared_block_layout(
-                latent_group.kv_cache_spec,
-                indexer_group.kv_cache_spec,
+            parent_layout = dsa_group_block_layout(
+                latent_group,
+                indexer_group,
                 capacity_bundles=kv_cache_config.num_blocks,
                 prefill_child=self.layerwise_prefill_p_node,
             )
@@ -502,6 +503,8 @@ class KVCacheCoordinator(ABC):
 
         if self.layerwise_prefill_p_node:
             bundle_bytes = layout.bundle_page_size_bytes + layout.scale_bytes_per_bundle
+        elif isinstance(layout, DSAResidentBlockLayout):
+            bundle_bytes = layout.model.bundle_bytes
         else:
             bundle_bytes = layout.allocation_bytes_per_bundle(
                 getattr(self, "dsa_shared_num_layer_pairs", 1),

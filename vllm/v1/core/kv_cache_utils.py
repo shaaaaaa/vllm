@@ -24,6 +24,8 @@ from vllm.v1.core.dsa_shared_pool import (
     dsa_preload_config,
     dsa_scratch_multiplier,
     dsa_scratch_tokens,
+    DSAResidentBlockLayout,
+    dsa_group_block_layout,
     dsa_shared_block_layout,
     layerwise_prefill_bank_count,
     layerwise_prefill_bundle_multiplier,
@@ -966,7 +968,7 @@ def dsa_dense_request_token_capacity(kv_cache_config: KVCacheConfig) -> int | No
     indexer = min(groups, key=lambda g: g.kv_cache_spec.page_size_bytes)
     if len(marked) != 1 or marked[0] is not latent:
         raise ValueError("Compact startup residency must mark only the latent group")
-    layout = dsa_shared_block_layout(latent.kv_cache_spec, indexer.kv_cache_spec)
+    layout = getattr(kv_cache_config, "dsa_resident_layout", None) or dsa_group_block_layout(latent, indexer)
     latent_tokens = (
         latent.kv_cache_spec.block_size
         * layout.latent_blocks_per_bundle
@@ -1022,9 +1024,8 @@ def get_max_concurrency_for_kv_cache_config(
             kv_cache_config.kv_cache_groups,
             key=lambda g: g.kv_cache_spec.page_size_bytes,
         )
-        layout = dsa_shared_block_layout(
-            latent_group.kv_cache_spec,
-            indexer_group.kv_cache_spec,
+        layout = dsa_group_block_layout(
+            latent_group, indexer_group,
             prefill_child=layerwise_prefill_p_node_enabled(),
         )
         latent_blocks_per_bundle = layout.latent_blocks_per_bundle
@@ -1473,11 +1474,65 @@ def get_kv_cache_config_from_groups(
                     f"indexer={indexer_layers}."
                 )
 
-            layout = dsa_shared_block_layout(
-                latent_group.kv_cache_spec,
-                indexer_group.kv_cache_spec,
+            layout = dsa_group_block_layout(
+                latent_group, indexer_group,
                 prefill_child=layerwise_prefill_p_node_enabled(),
             )
+            if isinstance(layout, DSAResidentBlockLayout):
+                model = layout.model
+                if dsa_index_topk is not None and dsa_index_topk % model.block_size:
+                    raise ValueError(
+                        "DSA index_topk must be an integer multiple of block_size"
+                    )
+                alignment = getattr(
+                    indexer_group.kv_cache_spec, "shared_pool_alignment_bytes", 0
+                )
+                usable = (available_memory - alignment) // model.bundle_bytes - 1
+                bundles = may_override_num_blocks(vllm_config, usable)
+                if for_profiling:
+                    # The profiling override is a count of dummy request rows.
+                    # Warmup writes both groups and can use the padding parent.
+                    bundles = max(
+                        1,
+                        cdiv(bundles, layout.latent_blocks_per_bundle)
+                        + cdiv(bundles, layout.indexer_blocks_per_bundle)
+                        - 1,
+                    )
+                size = (bundles + 1) * model.bundle_bytes
+                if bundles < 1 or (
+                    not for_profiling and size + alignment > available_memory
+                ):
+                    raise ValueError(
+                        "Resident DSA bundles exceed the available KV memory"
+                    )
+                logger.info(
+                    "DSA resident pool: %d usable bundles, %d bytes/bundle; "
+                    "latent %d layers, %d bytes/token, %d blocks/bundle; "
+                    "indexer %d layers, %d bytes/token, %d blocks/bundle.",
+                    bundles,
+                    model.bundle_bytes,
+                    len(model.latent_pages),
+                    model.latent_block_bytes // model.block_size,
+                    layout.latent_blocks_per_bundle,
+                    len(model.indexer_pages),
+                    model.indexer_block_bytes // model.block_size,
+                    layout.indexer_blocks_per_bundle,
+                )
+                return KVCacheConfig(
+                    num_blocks=bundles,
+                    kv_cache_tensors=[
+                        KVCacheTensor(
+                            size=size,
+                            shared_by=[
+                                *latent_group.layer_names,
+                                *indexer_group.layer_names,
+                            ],
+                        )
+                    ],
+                    kv_cache_groups=kv_cache_groups,
+                    dsa_index_topk=dsa_index_topk,
+                    dsa_num_speculative_tokens=dsa_num_speculative_tokens,
+                )
             latent_page = layout.latent_page_size_bytes
             indexer_page = layout.indexer_page_size_bytes
             bundle_page = layout.bundle_page_size_bytes
@@ -2137,9 +2192,8 @@ def _report_kv_cache_config(
             kv_cache_config.kv_cache_groups,
             key=lambda g: g.kv_cache_spec.page_size_bytes,
         )
-        layout = dsa_shared_block_layout(
-            latent_group.kv_cache_spec,
-            indexer_group.kv_cache_spec,
+        layout = dsa_group_block_layout(
+            latent_group, indexer_group,
             prefill_child=layerwise_prefill_p_node_enabled(),
         )
         latent_blocks_per_bundle = layout.latent_blocks_per_bundle
@@ -2248,12 +2302,10 @@ def _max_memory_usage_bytes_from_groups(
             indexer_group = min(
                 kv_cache_groups, key=lambda g: g.kv_cache_spec.page_size_bytes
             )
-            layout = dsa_shared_block_layout(
-                latent_group.kv_cache_spec,
-                indexer_group.kv_cache_spec,
+            layout = dsa_group_block_layout(
+                latent_group, indexer_group,
                 prefill_child=layerwise_prefill_p_node_enabled(),
             )
-            bundle_page = layout.bundle_page_size_bytes
             latent_blocks_per_bundle = layout.latent_blocks_per_bundle
             indexer_blocks_per_bundle = layout.indexer_blocks_per_bundle
             mode = dsa_kv_residency_mode()
@@ -2277,7 +2329,7 @@ def _max_memory_usage_bytes_from_groups(
                 layer_slots = len(latent_group.layer_names)
                 allocated_slots = cdiv(bundles, layer_slots) * layer_slots + 1
                 return (
-                    allocated_slots * (bundle_page + layout.scale_bytes_per_bundle)
+                    allocated_slots * (layout.bundle_page_size_bytes + layout.scale_bytes_per_bundle)
                     + layout.backing_alignment_bytes
                 )
             if scratch_tokens:
@@ -2311,11 +2363,14 @@ def _max_memory_usage_bytes_from_groups(
                 )
                 bundles = cdiv(
                     blocks,
-                    bundle_page // latent_group.kv_cache_spec.page_size_bytes,
+                    latent_blocks_per_bundle,
                 ) + cdiv(
                     blocks,
                     layout.indexer_blocks_per_bundle,
                 )
+            if isinstance(layout, DSAResidentBlockLayout):
+                alignment = getattr(indexer_group.kv_cache_spec, "shared_pool_alignment_bytes", 0)
+                return (bundles + 1) * layout.model.bundle_bytes + alignment
             return (bundles + 1) * layout.allocation_bytes_per_bundle(
                 len(latent_group.layer_names), len(indexer_group.layer_names)
             ) + layout.allocation_overhead_bytes(
@@ -2635,6 +2690,7 @@ def get_kv_cache_configs(
             num_blocks_old = kv_cache_config.num_blocks
             if num_blocks_old != min_num_blocks:
                 kv_cache_config.num_blocks = min_num_blocks
+                kv_cache_config.__dict__.pop("dsa_resident_layout", None)
                 if layerwise_prefill_p_node_enabled():
                     # Layerwise prefill uses one global slab containing one
                     # null bundle plus one child-bundle range per layer pair:

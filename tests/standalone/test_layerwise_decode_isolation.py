@@ -204,6 +204,9 @@ def test_concurrency_preserves_decode_formula(code, prefill, indexer_block_size)
         )
 
     namespace["dsa_shared_block_layout"] = synthetic_layout
+    namespace["dsa_group_block_layout"] = lambda latent, indexer, **kw: synthetic_layout(
+        latent.kv_cache_spec, indexer.kv_cache_spec, **kw)
+    namespace["DSAResidentBlockLayout"] = type("Resident", (), {})
     config = NS(model_config=NS(max_model_len=4096))
     cache = NS(num_blocks=96, kv_cache_groups=[latent, indexer])
     result = namespace["get_max_concurrency_for_kv_cache_config"](config, cache)

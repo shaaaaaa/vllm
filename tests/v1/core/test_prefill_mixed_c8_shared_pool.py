@@ -8,6 +8,7 @@ from types import SimpleNamespace as NS
 from unittest.mock import Mock
 
 import pytest
+import torch
 
 from tests.v1.core.test_indexer_c8_shared_pool import ROOT, specs
 from tests.v1.core.test_indexer_c8_shared_pool import api as api
@@ -30,6 +31,8 @@ def utilities(api, prefill):
     ]
     ns = dict(
         dsa_shared_block_layout=api.dsa_shared_block_layout,
+        dsa_group_block_layout=api.dsa_group_block_layout,
+        DSAResidentBlockLayout=api.DSAResidentBlockLayout,
         dsa_scratch_multiplier=api.dsa_scratch_multiplier,
         dsa_scratch_tokens=api.dsa_scratch_tokens,
         dsa_preload_config=api.dsa_preload_config,
@@ -241,3 +244,43 @@ def test_layout_preserves_legacy_positional_dimensions(api):
         147456, 32768, 3, 512, 64, 128, bundle_multiplier=2
     )
     assert prefill.latent_blocks_per_bundle == 4
+
+
+def test_model_resident_pool_budget_and_rank_reconciliation(api):
+    ns = utilities(api, False)
+    config, groups, _ = setup_case(api, True, False)
+    latent, indexer = groups
+    latent.layer_names = [f"model.layers.{i}.self_attn.attn" for i in range(79)]
+    indexer.layer_names = [
+        name.removesuffix(".attn") + ".indexer.k_cache"
+        for name in latent.layer_names[:22]
+    ]
+    latent.kv_cache_spec.num_kv_heads = indexer.kv_cache_spec.num_kv_heads = 1
+    ix = indexer.kv_cache_spec
+    ix.dsa_model_resident_pool = ix.cache_sparse_c8 = True
+    ix.c8_k_scale_cache_dtype = torch.float16
+    ix.indexer_c8_layer_names = tuple(indexer.layer_names[:16])
+    ix.shared_pool_alignment_bytes = 2 << 20
+    ns["get_kv_cache_groups"] = lambda *_: groups
+    ns["_project_kv_cache_groups_to_worker"] = lambda *_: groups
+    ns["KVCacheConfig"] = lambda **kw: NS(dsa_paired_bank_slots=0, **kw)
+    worker = {name: g.kv_cache_spec for g in groups for name in g.layer_names}
+    footprint = 91_008 * 128
+    configs = ns["get_kv_cache_configs"](
+        config,
+        [worker, worker],
+        [n * footprint + ix.shared_pool_alignment_bytes for n in (7, 5)],
+    )
+    for result in configs:
+        assert result.num_blocks == 4
+        (allocation,) = result.kv_cache_tensors
+        assert allocation.size == 5 * footprint
+        assert allocation.shared_by == latent.layer_names + indexer.layer_names
+    layout = api.dsa_group_block_layout(latent, indexer, 4)
+    assert layout.indexer_blocks_per_bundle == 25
+    assert layout.model.indexer_block_bytes == 3_616 * 128
+    config.cache_config.num_gpu_blocks_override = 64
+    warmup = ns["get_kv_cache_config_from_groups"](
+        config, groups, 0, for_profiling=True
+    )
+    assert warmup.num_blocks + 1 == 64 + 3
