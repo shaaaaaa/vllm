@@ -14,6 +14,7 @@ from vllm.v1.core.dsa_shared_pool import (
     DSASharedBundleAllocator,
     PrefillLayerBundlePool,
     dsa_block_pool_index,
+    dsa_dcp_reserved_blocks,
     dsa_scratch_blocks_for_topk,
     dsa_scratch_multiplier,
     DSAResidentBlockLayout,
@@ -238,6 +239,23 @@ class KVCacheCoordinator(ABC):
                     manager.ring_scratch = dsa_scratch_multiplier() == 2
                     if manager.ring_scratch:
                         self._ring_managers.append(manager)
+                    dcp_size = getattr(manager.kv_cache_spec, "dsa_dcp_size", None)
+                    fixed_tokens = getattr(
+                        manager.kv_cache_spec, "dsa_compact_startup_resident_prompt_tokens", 0
+                    )
+                    if dcp_size or fixed_tokens:
+                        scratch, fixed_prompt = dsa_dcp_reserved_blocks(
+                            scratch_blocks,
+                            scratch_block_size,
+                            dcp_size or 1,
+                            getattr(manager.block_pool, "blocks_per_bundle", 1),
+                            fixed_tokens,
+                        )
+                        if dcp_size and dcp_size > 1:
+                            manager.dcp_live_origin_blocks = scratch + fixed_prompt
+                        elif fixed_tokens:
+                            # Local live positions retain their original table indices.
+                            manager.local_resident_prefix_blocks = scratch + fixed_prompt
                     logger.info(
                         "DSA latent scratch blocks: topk=%d spec_tokens=%d "
                         "rows=%d block_size=%d scratch_blocks=%d.",

@@ -114,6 +114,7 @@ def test_actual_sizing_charges_null_bundle_and_all_scales(api, c8, layers, align
         and n.name == "get_kv_cache_config_from_groups"
     )
     namespace = dict(
+        dsa_dcp_reserved_blocks=api.dsa_dcp_reserved_blocks,
         dsa_shared_block_layout=api.dsa_shared_block_layout,
         dsa_group_block_layout=api.dsa_group_block_layout,
         DSAResidentBlockLayout=api.DSAResidentBlockLayout,
@@ -219,6 +220,7 @@ def profiling_case(api, monkeypatch):
     module = ast.parse("from __future__ import annotations")
     module.body.extend(functions)
     ns = dict(
+        dsa_dcp_reserved_blocks=api.dsa_dcp_reserved_blocks,
         dsa_shared_block_layout=api.dsa_shared_block_layout,
         dsa_group_block_layout=api.dsa_group_block_layout,
         DSAResidentBlockLayout=api.DSAResidentBlockLayout,

@@ -174,7 +174,6 @@ def test_boundary_compact_bundle_cost_and_exact_capacity(scratch_rows, free):
         "_blocks_per_bundle",
         "_round_up_to_bundle",
         "_round_down_to_bundle",
-        "_dcp_compact_block_offset",
         "_compact_required_indices",
     }
     cls = ast.ClassDef(
@@ -194,8 +193,10 @@ def test_boundary_compact_bundle_cost_and_exact_capacity(scratch_rows, free):
     manager.block_pool = NS(blocks_per_bundle=2)
     manager.kv_cache_spec = NS()
     manager.block_size = 128
+    manager.local_resident_prefix_blocks = 0
     manager.scratch_blocks = scratch_rows * 2048 // 128
     manager.ring_scratch = False
+    manager.dcp_live_origin_blocks = 0
     kwargs, _ = schedule_allocation()
     reusable = kwargs["num_external_computed_tokens"]
     allocation_end = reusable + kwargs["num_lookahead_tokens"]

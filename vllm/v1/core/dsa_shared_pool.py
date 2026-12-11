@@ -86,6 +86,27 @@ def dsa_scratch_blocks_for_topk(
     return _cdiv(dsa_scratch_tokens(num_rows * index_topk), block_size)
 
 
+def dsa_dcp_reserved_blocks(
+    scratch_blocks: int,
+    block_size: int,
+    dcp_size: int,
+    blocks_per_bundle: int,
+    resident_prompt_tokens: int,
+) -> tuple[int, int]:
+    """Return per-rank, bundle-aligned dynamic and fixed prompt page counts.
+
+    Rank zero owns the entire global head page and can own a full stripe of
+    the remaining (unaligned) suffix. Pack its owned rows together before
+    rounding. With size one the local table keeps its original live positions.
+    """
+    scratch = _cdiv(scratch_blocks, blocks_per_bundle) * blocks_per_bundle
+    head = min(resident_prompt_tokens, block_size)
+    tail = resident_prompt_tokens - head
+    max_local_pages = _cdiv(head, block_size) + _cdiv(tail, block_size * dcp_size)
+    fixed = _cdiv(max_local_pages, blocks_per_bundle)
+    return scratch, fixed * blocks_per_bundle
+
+
 def paired_bank_indexer_block_map(bundle_slots: int) -> tuple[int, ...]:
     """Map canonical BF16 bank IDs to compact C8 blocks, including null banks."""
     if type(bundle_slots) is not int or bundle_slots <= 0:

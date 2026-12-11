@@ -3,6 +3,8 @@
 """Explicit cold-compact startup sizing without relaxing allocation budgets."""
 
 import ast
+import copy
+from dataclasses import make_dataclass, replace
 from types import SimpleNamespace as NS
 
 import pytest
@@ -19,6 +21,9 @@ def methods(api, prefill=False):
         "_dsa_compact_startup_bundles",
         "dsa_dense_request_token_capacity",
         "_estimate_max_model_len_from_groups",
+        "_auto_fit_max_model_len",
+        "_project_kv_cache_groups_to_worker",
+        "generate_scheduler_kv_cache_config",
         "_check_enough_kv_cache_memory",
         "_report_kv_cache_config",
     }
@@ -29,6 +34,11 @@ def methods(api, prefill=False):
         if isinstance(n, ast.FunctionDef) and n.name in names
     )
     namespace["format_gib"] = lambda size: str(size / 2**30)
+    namespace["replace"] = replace
+    namespace["copy"] = copy
+    namespace["KVCacheGroupSpec"] = make_dataclass(
+        "KVCacheGroupSpec", ["layer_names", "kv_cache_spec"]
+    )
     exec(compile(module, str(path), "exec"), namespace)
     return namespace
 
@@ -79,7 +89,6 @@ def actual_manager(bundle_width, dcp_size=1):
         "_blocks_per_bundle",
         "_round_up_to_bundle",
         "_round_down_to_bundle",
-        "_dcp_compact_block_offset",
         "_compact_required_indices",
     }
     module = ast.parse("from __future__ import annotations\nclass Manager: pass")
@@ -92,8 +101,10 @@ def actual_manager(bundle_width, dcp_size=1):
     manager.block_pool = NS(blocks_per_bundle=bundle_width)
     manager.kv_cache_spec = NS(dsa_dcp_size=dcp_size if dcp_size > 1 else None)
     manager.block_size = 128 * dcp_size
+    manager.local_resident_prefix_blocks = 0
     manager.scratch_blocks = 32
     manager.ring_scratch = False
+    manager.dcp_live_origin_blocks = 32 if dcp_size > 1 else 0
     return manager
 
 
@@ -220,6 +231,70 @@ def test_dense_default_and_prefill_behavior_remain_explicit(api):
         methods(api, True)["_max_memory_usage_bytes_from_groups"](config, groups)
 
 
+@pytest.mark.parametrize(
+    "window,per_rank_pages",
+    [(0, 0), (1, 2), (128, 2), (129, 2), (640, 2), (641, 4), (16384, 34)],
+)
+def test_fixed_prompt_is_charged_only_to_compact_admissions(
+    api, window, per_rank_pages
+):
+    config, groups, layout = case(api, length=100001, threshold=8192)
+    latent, indexer = (group.kv_cache_spec for group in groups)
+    latent.dsa_dcp_size, indexer.dsa_dcp_size = 4, 1
+    latent.dsa_compact_startup_resident_prompt_tokens = window
+    width = layout.latent_blocks_per_bundle
+    scratch, fixed = api.dsa_dcp_reserved_blocks(32, 128, 4, width, window)
+    assert (scratch, fixed) == (32, per_rank_pages)
+
+    ns = methods(api)
+    memory = ns["_max_memory_usage_bytes_from_groups"]
+    maximum = memory(config, groups)
+    latent.dsa_compact_startup_resident_prompt_tokens = 0
+    extra = per_rank_pages // width * layout.allocation_bytes_per_bundle(79, 22)
+    assert maximum == memory(config, groups) + extra
+
+    config.model_config.max_model_len = 8192
+    dense_maximum = memory(config, groups)
+    latent.dsa_compact_startup_resident_prompt_tokens = window
+    assert memory(config, groups) == dense_maximum
+
+
+@pytest.mark.parametrize("length", [8192, 20480, 20481, 65537])
+def test_local_fixed_budget_matches_materialized_pages(api, length):
+    _, _, layout = case(api, length=length)
+    width = layout.latent_blocks_per_bundle
+    allocator = actual_manager(width)
+    scratch, fixed = api.dsa_dcp_reserved_blocks(32, 128, 1, width, 16384)
+    allocator.local_resident_prefix_blocks = scratch + fixed
+    get_size = methods(api)["_dsa_compact_startup_bundles"]
+    required = get_size(
+        length, layout, latent_block_size=128, indexer_block_size=128,
+        scratch_tokens=4096, dense_tokens=0, resident_prompt_tokens=16384,
+    )
+    indices = allocator._compact_required_indices(length - 1, length, length - 1, force_compact=True)
+    indexer = (length + 128 * layout.indexer_blocks_per_bundle - 1) // (128 * layout.indexer_blocks_per_bundle)
+    assert required == len(indices) // width + indexer
+
+
+@pytest.mark.parametrize("world", [2, 4, 8])
+def test_fixed_prompt_reservation_fits_all_dcp_stripe_offsets(api, world):
+    block_size, bundle = 4, 2
+    cycle = world * block_size
+    for budget in range(2 * cycle + 2):
+        head = min(budget, block_size)
+        tail = budget - head
+        peak = 0
+        for end in range(budget, budget + cycle):
+            counts = [0] * world
+            counts[0] = head
+            for pos in range(end - tail, end):
+                counts[pos // block_size % world] += 1
+            peak = max(peak, *counts)
+        _, fixed = api.dsa_dcp_reserved_blocks(31, block_size, world, bundle, budget)
+        required_bundles = (peak + block_size * bundle - 1) // (block_size * bundle)
+        assert fixed == bundle * required_bundles
+
+
 @pytest.mark.parametrize("threshold", [0, 140000, 2000000])
 def test_dense_policy_floor_and_reconciled_capacity(api, threshold):
     ns = methods(api)
@@ -306,3 +381,31 @@ def test_configurable_ring_scratch_capacity(monkeypatch):
             dsa_scratch_tokens(4096)
     monkeypatch.setenv("VLLM_ASCEND_SFA_PREFETCH_TYPE", "0")
     assert dsa_scratch_tokens(4096) == 4096
+
+
+def test_auto_fit_negotiates_fixed_prompt_window_across_workers(api):
+    ns = methods(api)
+    config, groups, _ = case(api, length=20000)
+    latent, indexer = (g.kv_cache_spec for g in groups)
+    latent.dsa_dcp_size, indexer.dsa_dcp_size = 4, 1
+    latent.dsa_compact_startup_resident_prompt_tokens = 20000
+    available = ns["_max_memory_usage_bytes_from_groups"](config, groups)
+    # Workers report immutable specs at the original model limit.
+    original = 1000000
+    latent.dsa_compact_startup_resident_prompt_tokens = original
+    frozen = make_dataclass("LatentSpec", list(vars(latent)), frozen=True)
+    groups[0].kv_cache_spec = frozen(**vars(latent))
+    config.model_config.original_max_model_len = -1
+    config.model_config.max_model_len = original
+    worker = {name: g.kv_cache_spec for g in groups for name in g.layer_names}
+    ns["get_kv_cache_groups"] = lambda *_: groups
+    caches = ns["get_kv_cache_configs"](config, [worker, worker], [available] * 2)
+    fitted = config.model_config.max_model_len
+    assert 20000 <= fitted < original
+    scheduler_cache = ns["generate_scheduler_kv_cache_config"](caches)
+    for cache in [*caches, scheduler_cache]:
+        spec = cache.kv_cache_groups[0].kv_cache_spec
+        assert spec.dsa_compact_startup_resident_prompt_tokens == fitted
+    assert groups[0].kv_cache_spec.dsa_compact_startup_resident_prompt_tokens == original
+    config.model_config.max_model_len = fitted + 1
+    assert ns["_max_memory_usage_bytes_from_groups"](config, groups) > available

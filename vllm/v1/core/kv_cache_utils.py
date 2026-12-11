@@ -20,6 +20,7 @@ from vllm.utils.math_utils import cdiv
 from vllm.utils.mem_utils import format_gib
 from vllm.v1.core.dsa_shared_pool import (
     DSABlockAllocationMode,
+    dsa_dcp_reserved_blocks,
     dsa_scratch_multiplier,
     dsa_scratch_tokens,
     DSAResidentBlockLayout,
@@ -873,6 +874,7 @@ def _dsa_compact_startup_bundles(
     scratch_tokens: int,
     dense_tokens: int,
     latent_dcp_size: int = 1,
+    resident_prompt_tokens: int = 0,
 ) -> int:
     """Bound initial cold restores and the short full-resident policy.
 
@@ -899,13 +901,24 @@ def _dsa_compact_startup_bundles(
     required = cdiv(dense_latent, latent_tokens) + cdiv(dense_end, indexer_tokens)
     if max_tokens <= dense_end:
         return required
-    scratch = cdiv(scratch_tokens, latent_slots)
+    scratch, fixed_prompt = dsa_dcp_reserved_blocks(
+        cdiv(scratch_tokens, latent_block_size),
+        latent_block_size,
+        latent_dcp_size,
+        layout.latent_blocks_per_bundle,
+        min(resident_prompt_tokens, max_tokens),
+    )
+    reserved = (scratch + fixed_prompt) // layout.latent_blocks_per_bundle
 
     def compact(tokens: int) -> int:
         tail_start = max(tokens - 2, 0) // latent_tokens
+        total = cdiv(tokens, latent_tokens)
         if latent_dcp_size == 1:
-            tail_start = max(scratch, tail_start)
-        latent = scratch + max(0, cdiv(tokens, latent_tokens) - tail_start)
+            # Local live pages keep their original indices. A short request
+            # materializes only the part of the protected prefix it can use.
+            latent = min(reserved, total) + max(0, total - max(reserved, tail_start))
+        else:
+            latent = reserved + max(0, total - tail_start)
         return latent + cdiv(tokens, indexer_tokens)
 
     # Between boundary prompts compact residency is monotonic. At a boundary
@@ -1454,6 +1467,19 @@ def get_kv_cache_config_from_groups(
                 latent_group, indexer_group,
                 prefill_child=layerwise_prefill_p_node_enabled(),
             )
+            max_model_len = vllm_config.model_config.max_model_len
+            # Specs precede memory profiling. Publish the fitted window in
+            # the group sent to both workers and scheduler after auto-fit.
+            latent_spec = latent_group.kv_cache_spec
+            resident_prompt_tokens = getattr(
+                latent_spec, "dsa_compact_startup_resident_prompt_tokens", 0
+            )
+            if resident_prompt_tokens > max_model_len:
+                resident_prompt_tokens = max_model_len
+                latent_group.kv_cache_spec = replace(
+                    latent_spec,
+                    dsa_compact_startup_resident_prompt_tokens=resident_prompt_tokens,
+                )
             if isinstance(layout, DSAResidentBlockLayout):
                 model = layout.model
                 if dsa_index_topk is not None and dsa_index_topk % model.block_size:
@@ -1604,7 +1630,6 @@ def get_kv_cache_config_from_groups(
                 raise ValueError(
                     "C8 shared KV pool including scales exceeds the HBM budget"
                 )
-            max_model_len = vllm_config.model_config.max_model_len
             max_num_seqs = vllm_config.scheduler_config.max_num_seqs
             latent_ctx_blocks = cdiv(
                 max_model_len,
@@ -1630,9 +1655,17 @@ def get_kv_cache_config_from_groups(
             full_context_bundles = cdiv(
                 latent_ctx_blocks, latent_blocks_per_bundle
             ) + cdiv(indexer_ctx_blocks, indexer_blocks_per_bundle)
-            sparse_decode_bundles = cdiv(
-                scratch_blocks, latent_blocks_per_bundle
-            ) + cdiv(indexer_ctx_blocks, indexer_blocks_per_bundle)
+            sparse_pages = dsa_dcp_reserved_blocks(
+                scratch_blocks,
+                latent_group.kv_cache_spec.block_size,
+                getattr(latent_group.kv_cache_spec, "dsa_dcp_size", None) or 1,
+                latent_blocks_per_bundle,
+                resident_prompt_tokens,
+            )
+            sparse_decode_bundles = (
+                sum(sparse_pages) // latent_blocks_per_bundle
+                + cdiv(indexer_ctx_blocks, indexer_blocks_per_bundle)
+            )
             full_context_capacity = (
                 num_bundles // full_context_bundles if full_context_bundles else 0
             )
@@ -2290,6 +2323,11 @@ def _max_memory_usage_bytes_from_groups(
             scratch_tokens = getattr(
                 latent_group.kv_cache_spec, "dsa_compact_startup_scratch_tokens", 0
             )
+            resident_prompt_tokens = getattr(
+                latent_group.kv_cache_spec,
+                "dsa_compact_startup_resident_prompt_tokens",
+                0,
+            )
             latent_dcp_size = getattr(latent_group.kv_cache_spec, "dsa_dcp_size", None)
             if scratch_tokens and mode == "prefill_child":
                 raise ValueError("Compact startup residency requires a shared D pool")
@@ -2323,6 +2361,7 @@ def _max_memory_usage_bytes_from_groups(
                         0,
                     ),
                     latent_dcp_size=latent_dcp_size or 1,
+                    resident_prompt_tokens=resident_prompt_tokens,
                 )
             elif latent_dcp_size is not None:
                 bundles = dsa_required_bundles(

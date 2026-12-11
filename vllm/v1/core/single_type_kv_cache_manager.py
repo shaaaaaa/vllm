@@ -510,28 +510,30 @@ class FullAttentionManager(SingleTypeKVCacheManager):
 class DSALatentManager(FullAttentionManager):
     """DSA shrink-latent (stage 2): manager for the MLA latent group.
 
-    The fixed compact-scratch prefix remains in the request block table and is
-    never released before request completion. Blocks after that prefix are
+    Compact scratch and fixed prompt pages remain in the request block
+    table until request completion. Blocks after that prefix are
     released only through an LMCache-completed ``committed_end``.
     """
 
     scratch_blocks = 0
+    local_resident_prefix_blocks = 0
+    dcp_live_origin_blocks = 0
     ring_scratch = False
 
-    def _initial_scratch_blocks(self, prefix_tokens: int) -> int:
-        offset = self._dcp_compact_block_offset()
-        blocks = offset or self._round_up_to_bundle(self.scratch_blocks)
-        if not self.ring_scratch and not offset:
-            prefix = self._round_up_to_bundle(cdiv(prefix_tokens, self.block_size))
-            blocks = min(blocks, prefix)
-        return blocks
+    def _initial_reserved_blocks(self, prefix_tokens: int) -> int:
+        if self.dcp_live_origin_blocks:
+            return self.dcp_live_origin_blocks
+        scratch = self._round_up_to_bundle(self.scratch_blocks)
+        reserved = self.local_resident_prefix_blocks or scratch
+        pages = self._round_up_to_bundle(cdiv(prefix_tokens, self.block_size))
+        return min(reserved, max(scratch if self.ring_scratch else 0, pages))
 
     def new_ring_blocks(self, request_id: str, compact: bool) -> int:
         if not self.ring_scratch or self.req_to_blocks.get(request_id):
             return 0
         # With DCP only a shifted compact table can have remapped history.
         # Ordinary decode can release saved history later in a long generation.
-        if not compact and self._dcp_compact_block_offset():
+        if not compact and self.dcp_live_origin_blocks:
             return 0
         return self._round_up_to_bundle(self.scratch_blocks)
 
@@ -541,6 +543,10 @@ class DSALatentManager(FullAttentionManager):
         ring = self.new_ring_blocks(request_id, compact=False) if count > 0 else 0
         if not ring:
             return super()._allocate_request_blocks(request_id, count)
+        return self._allocate_ring_prefix(ring, count)
+
+    def _allocate_ring_prefix(self, ring: int, count: int) -> list[KVCacheBlock]:
+        # Only the dynamic ring needs consecutive page IDs for a single host DMA range.
         prefix = self.block_pool.get_new_blocks(ring, contiguous=True)
         if count <= ring:
             return prefix
@@ -573,11 +579,6 @@ class DSALatentManager(FullAttentionManager):
         blocks_per_bundle = self._blocks_per_bundle()
         return num_blocks // blocks_per_bundle * blocks_per_bundle
 
-    def _dcp_compact_block_offset(self) -> int:
-        if (getattr(self.kv_cache_spec, "dsa_dcp_size", None) or 1) > 1:
-            return self._round_up_to_bundle(self.scratch_blocks)
-        return 0
-
     def _compact_required_indices(
         self,
         prefix_tokens: int,
@@ -589,34 +590,36 @@ class DSALatentManager(FullAttentionManager):
     ) -> Sequence[int]:
         """Return physical latent rows required by the current allocation.
 
-        During compact decode, the first rows are sparse-retrieval scratch and
-        the tail rows hold newly computed decode positions. If an external
-        load later falls back to prefill, num_tokens_main_model moves back
-        inside the prompt and every row up to the current prefill chunk is
-        materialized again.
+        During compact decode, reserved rows hold sparse-retrieval scratch and
+        the fixed prompt region. Live rows hold newly computed decode positions.
+        If an external load falls back to prefill, num_tokens_main_model moves
+        back inside the prompt, materializing rows up to the current chunk.
         """
         required_blocks = self._round_up_to_bundle(
             cdiv(num_tokens, self.block_size)
         )
-        offset = self._dcp_compact_block_offset()
-        scratch_end = offset or self._round_up_to_bundle(self.scratch_blocks)
+        offset = self.dcp_live_origin_blocks
         if not force_compact and num_tokens_main_model <= prefix_tokens:
             # External lookup/load failed: dense prefill needs a contiguous
             # latent prefix. Grow it chunk by chunk as scheduling progresses.
-            return range(scratch_end if allocated_ring else 0, offset + required_blocks)
+            first = self._initial_reserved_blocks(prefix_tokens) if allocated_ring else 0
+            return range(first, offset + required_blocks)
 
-        if (
-            not self.ring_scratch
-            and not offset
-            and prefix_tokens < self.scratch_blocks * self.block_size
-        ):
+        reserved_end = (
+            offset or self.local_resident_prefix_blocks or self._round_up_to_bundle(self.scratch_blocks)
+        )
+        if not offset and prefix_tokens < reserved_end * self.block_size:
             # A resident short prefix needs no unused sparse scratch rows.
             # Grow that prefix normally as decode/lookahead consumes more slots.
-            scratch_end = min(scratch_end, required_blocks)
+            required_prefix = required_blocks
+            if self.ring_scratch:
+                required_prefix = max(self._round_up_to_bundle(self.scratch_blocks), required_prefix)
+            reserved_end = min(reserved_end, required_prefix)
         tail_start = max(
             self._round_down_to_bundle(prefix_tokens // self.block_size),
             released_blocks,
         )
+        prefix_to_check = reserved_end
         if force_compact:
             # A bootstrap shadow forward needs the final prompt bundle as well
             # as every live tail block requested by this scheduler step.
@@ -624,10 +627,16 @@ class DSALatentManager(FullAttentionManager):
             tail_start = min(
                 tail_start, self._round_down_to_bundle(final_prompt_idx)
             )
-        tail = range(max(scratch_end, offset + tail_start), offset + required_blocks)
-        # A committed ring owns every block in its prefix until free(). Only
-        # live tail blocks can be missing, including after a window release.
-        return tail if allocated_ring else list(range(scratch_end)) + list(tail)
+        elif offset > self.scratch_blocks or (
+            self.local_resident_prefix_blocks
+            and prefix_tokens >= self.local_resident_prefix_blocks * self.block_size
+        ):
+            # Admission allocated the fixed prompt pages. They remain owned
+            # until the request is freed, so only recheck scratch and live pages.
+            prefix_to_check = self._round_up_to_bundle(self.scratch_blocks)
+        tail = range(max(reserved_end, offset + tail_start), offset + required_blocks)
+        first = self._initial_reserved_blocks(prefix_tokens) if allocated_ring else 0
+        return tail if first >= prefix_to_check else list(range(first, prefix_to_check)) + list(tail)
 
     def _get_num_missing_blocks(
         self,
@@ -649,7 +658,7 @@ class DSALatentManager(FullAttentionManager):
         num_tokens_main_model: int,
     ) -> int:
         """Admission cost for an initial complete external DSA hit."""
-        if self.ring_scratch or self._dcp_compact_block_offset():
+        if self.ring_scratch or self.dcp_live_origin_blocks:
             # A capacity probe can fail. Only allocation establishes a shifted table.
             total_computed_tokens = self._compact_external_prefix_tokens.get(
                 request_id, total_computed_tokens
@@ -708,7 +717,7 @@ class DSALatentManager(FullAttentionManager):
         num_local_computed_tokens: int,
         num_external_computed_tokens: int,
     ) -> None:
-        """Create a prompt-sized logical table backed only by scratch rows."""
+        """Allocate the reserved rows of the compact request block table."""
         if request_id in self.num_cached_block:
             assert len(new_computed_blocks) == 0
             return
@@ -719,22 +728,22 @@ class DSALatentManager(FullAttentionManager):
         )
         assert num_external_computed_tokens > 0
         prefix_tokens = num_local_computed_tokens + num_external_computed_tokens
-        offset = self._dcp_compact_block_offset()
-        scratch_blocks = self._initial_scratch_blocks(prefix_tokens)
+        offset = self.dcp_live_origin_blocks
+        reserved_blocks = self._initial_reserved_blocks(prefix_tokens)
         allocated_blocks = (
-            self.block_pool.get_new_blocks(scratch_blocks, contiguous=True)
+            self._allocate_ring_prefix(self._round_up_to_bundle(self.scratch_blocks), reserved_blocks)
             if self.ring_scratch
-            else self.block_pool.get_new_blocks(scratch_blocks)
+            else self.block_pool.get_new_blocks(reserved_blocks)
         )
-        assert len(allocated_blocks) == scratch_blocks
+        assert len(allocated_blocks) == reserved_blocks
 
         logical_blocks = max(
-            cdiv(prefix_tokens, self.block_size) + offset, scratch_blocks
+            cdiv(prefix_tokens, self.block_size) + offset, reserved_blocks
         )
         req_blocks = self.req_to_blocks[request_id]
         assert not req_blocks
         req_blocks.extend(allocated_blocks)
-        req_blocks.extend([self._null_block] * (logical_blocks - scratch_blocks))
+        req_blocks.extend([self._null_block] * (logical_blocks - reserved_blocks))
         self._compact_external_prefix_tokens[request_id] = prefix_tokens
         self._compact_external_released_blocks.setdefault(request_id, 0)
         self.num_cached_block[request_id] = len(req_blocks)
@@ -742,14 +751,16 @@ class DSALatentManager(FullAttentionManager):
             logger.info(
                 "[DSA_COMPACT_TABLE_CREATED] req=%s prefix_tokens=%d "
                 "logical_blocks=%d resident_blocks=%d null_blocks=%d "
-                "scratch_blocks=%d blocks_per_bundle=%d resident_bundles=%d "
+                "scratch_blocks=%d reserved_blocks=%d blocks_per_bundle=%d "
+                "resident_bundles=%d "
                 "free_blocks_after=%d resident_ids=%s",
                 request_id,
                 prefix_tokens,
                 len(req_blocks),
                 sum(not block.is_null for block in req_blocks),
                 sum(block.is_null for block in req_blocks),
-                scratch_blocks,
+                min(reserved_blocks, self._round_up_to_bundle(self.scratch_blocks)),
+                reserved_blocks,
                 self._blocks_per_bundle(),
                 cdiv(
                     sum(not block.is_null for block in req_blocks),
@@ -922,8 +933,8 @@ class DSALatentManager(FullAttentionManager):
             self, "_compact_external_prefix_tokens", None
         )
         compact = compact_requests is not None and request_id in compact_requests
-        offset = self._dcp_compact_block_offset() if compact else 0
-        start = offset or self.scratch_blocks
+        offset = self.dcp_live_origin_blocks if compact else 0
+        start = offset or self.local_resident_prefix_blocks or self.scratch_blocks
         end = min(offset + committed_end // self.block_size, len(blocks))
         if compact:
             released_blocks = self._compact_external_released_blocks

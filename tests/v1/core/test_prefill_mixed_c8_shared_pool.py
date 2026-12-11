@@ -30,6 +30,7 @@ def utilities(api, prefill):
         if isinstance(n, ast.FunctionDef) and n.name in names
     ]
     ns = dict(
+        dsa_dcp_reserved_blocks=api.dsa_dcp_reserved_blocks,
         dsa_shared_block_layout=api.dsa_shared_block_layout,
         dsa_group_block_layout=api.dsa_group_block_layout,
         DSAResidentBlockLayout=api.DSAResidentBlockLayout,
