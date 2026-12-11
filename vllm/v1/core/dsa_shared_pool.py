@@ -252,7 +252,7 @@ class DSAResidentBundle:
 
     def blocks_per_bundle(self, owner: DSASharedBlockOwner) -> int:
         if owner == DSASharedBlockOwner.LATENT:
-            return 2
+            return 4
         if owner == DSASharedBlockOwner.INDEXER:
             return len(next(iter(self.indexer_placement.values()))[0][1])
         raise ValueError(f"Invalid decoder bundle owner {owner}")
@@ -272,24 +272,24 @@ class DSAResidentBundle:
 
     @cached_property
     def indexer_placement(self):
-        """Map a group of indexer children to one donor layer per indexer layer."""
-        layer_count = len(self.indexer_pages)
-        band_count = len(self.latent_pages) // layer_count
+        """Use opposite halves of each donor for two registered indexer layers."""
+        donors_per_band = _cdiv(len(self.indexer_pages), 2)
+        band_count = len(self.latent_pages) // donors_per_band
         if not band_count:
             raise ValueError(
-                "A decoder bundle needs one latent layer per indexer layer"
+                "A decoder bundle needs one latent layer per pair of indexer layers"
             )
 
-        # One band retains the old key layout: the first children occupy K
-        # consecutively and the remaining children occupy PE consecutively.
+        # Each half retains the original K run followed by the PE run.
+        # An unpaired last indexer layer uses the front half of its donor.
         shapes = {sizes for _, sizes in self.indexer_pages}
         slot_bytes = max(self.logical_indexer_page_bytes, max(map(sum, shapes)))
         native_sizes = {size for sizes in shapes for size in sizes}
-        latent_width = self.blocks_per_bundle(DSASharedBlockOwner.LATENT)
-        widths = tuple(latent_width * size for size in self.latent_pages[0][1])
+        pages_per_half = self.blocks_per_bundle(DSASharedBlockOwner.LATENT) // 2
+        half_widths = tuple(pages_per_half * size for size in self.latent_pages[0][1])
         counts = tuple(
             width // slot_bytes if all(width % s == 0 for s in native_sizes) else 0
-            for width in widths
+            for width in half_widths
         )
         if not any(counts):
             raise ValueError("Registered indexer pages do not fit in a latent layer")
@@ -301,12 +301,15 @@ class DSAResidentBundle:
         }
         layers = {}
         for j, (name, sizes) in enumerate(self.indexer_pages):
-            donor_layers = self.latent_pages[j : band_count * layer_count : layer_count]
+            first_donor, half = divmod(j, 2)
+            donor_layers = self.latent_pages[
+                first_donor : band_count * donors_per_band : donors_per_band
+            ]
             layers[name] = tuple(
                 (
                     size,
                     tuple(
-                        (donors[latent_name, plane], start)
+                        (donors[latent_name, plane], half * half_widths[plane] + start)
                         for latent_name, _ in donor_layers
                         for plane, start in field_offsets
                     ),

@@ -52,60 +52,73 @@ def test_model_shape_and_precision_determine_capacity():
     actual = model(79, names, tuple(names[:16]))
     assert actual.latent_block_bytes == 91008 * 128
     assert actual.indexer_block_bytes == 3616 * 128
-    assert actual.bundle_bytes == 23_298_048
-    assert actual.blocks_per_bundle(LATENT) == 2
-    assert actual.blocks_per_bundle(INDEXER) == 27
+    assert actual.bundle_bytes == 46_596_096
+    assert actual.blocks_per_bundle(LATENT) == 4
+    assert actual.blocks_per_bundle(INDEXER) == 63
     other = model(32, names[::4], None, block=64, heads=2)
     assert other.latent_block_bytes == 32 * 1152 * 64 * 2
     assert other.indexer_block_bytes == 6 * 130 * 64 * 2
-    assert other.blocks_per_bundle(INDEXER) == 45
+    assert other.blocks_per_bundle(INDEXER) == 90
     assert model(32, names[::4], ()).indexer_block_bytes == 6 * 256 * 128
 
 
 @pytest.mark.parametrize("usable_parents", [2, 3])
-def test_glm_indexer_children_use_whole_pages_in_three_latent_bands(usable_parents):
-    layer_ids = [0, 1, 2, *range(6, 79, 4)]
+@pytest.mark.parametrize(
+    "latent_count,layer_ids,c8,donors_per_band,bands",
+    [
+        (79, [0, 1, 2, *range(6, 79, 4)], slice(3, 19), 11, 7),
+        (9, [0, 3, 8], slice(1, 3), 2, 4),
+    ],
+    ids=["glm53", "unpaired-last-layer"],
+)
+def test_indexer_layer_pairs_use_separate_halves(
+    usable_parents, latent_count, layer_ids, c8, donors_per_band, bands
+):
     names = [f"i{layer}" for layer in layer_ids]
-    spec = model(79, names, tuple(names[3:19]))
+    spec = model(latent_count, names, tuple(names[c8]))
     layout = pool.DSAResidentBlockLayout(spec, usable_parents)
     latent, indexer = layout.physical_planes
-    assert len(names) == 22
+    assert layout.indexer_blocks_per_bundle == bands * 9
     for parent in range(usable_parents + 1):  # Include the padding parent.
         for child in range(layout.indexer_blocks_per_bundle):
             band, slot = divmod(child, 9)
             donor_field = int(slot == 8)  # Eight children in K, one in PE.
             for j, (name, sizes) in enumerate(spec.indexer_pages):
-                donor_name, donor_sizes = spec.latent_pages[22 * band + j]
-                donor_width = 2 * donor_sizes[donor_field]
-                donor_start = (
-                    latent[donor_name][donor_field].offset + parent * donor_width
+                donor_name, donor_sizes = spec.latent_pages[
+                    donors_per_band * band + j // 2
+                ]
+                page_size = donor_sizes[donor_field]
+                first_page = 4 * parent + (0 if j % 2 == 0 else 2)
+                half_start = (
+                    latent[donor_name][donor_field].offset + first_page * page_size
                 )
+                half_end = half_start + 2 * page_size
                 key_size = sizes[0]
-                key_start = donor_start + (slot if slot < 8 else 0) * key_size
+                key_start = half_start + (slot if slot < 8 else 0) * key_size
                 key = indexer[name][0]
                 base, stride = key.addresses[child]
                 assert key.offset + (base + parent * stride) * key_size == key_start
-                assert key_start + key_size <= donor_start + donor_width
+                assert key_start + key_size <= half_end
                 if len(sizes) == 2:
                     # Scale follows the full run of keys in the same donor.
                     scale_size = sizes[1]
                     count = 8 if slot < 8 else 1
-                    scale_start = donor_start + count * key_size
+                    scale_start = half_start + count * key_size
                     scale_start += (slot if slot < 8 else 0) * scale_size
                     scale = indexer[name][1]
                     base, stride = scale.addresses[child]
                     assert scale.offset + (base + parent * stride) * scale_size == (
                         scale_start
                     )
-                    assert scale_start + scale_size <= donor_start + donor_width
+                    assert scale_start + scale_size <= half_end
 
 
 def test_dma_boundaries_match_one_legacy_nine_page_bank():
     legacy = pool.DSAPairedIndexerBlockLayout(
-        147456, 32768, 6, paired_indexer_banks=True, indexer_scale_page_size_bytes=256
+        147456, 32768, 14, paired_indexer_banks=True, indexer_scale_page_size_bytes=256
     )
     old_blocks = []
-    for parent in range(1, 7):
+    for parent in range(1, legacy.capacity_bundles + 1):
         blocks = legacy.block_ids_for_bundle(INDEXER, parent)
         # The paired layout stores K for both banks, then PE for both banks.
         old_blocks.extend((*blocks[:8], blocks[16]))
@@ -136,6 +149,7 @@ def test_dma_boundaries_match_one_legacy_nine_page_bank():
         (32, 8, 0),
         (32, 8, 8),
         (6, 2, 1),
+        (9, 3, 2),
     ],
 )
 def test_dense_views_isolate_owners_across_releases(latent_count, indexers, c8):
@@ -263,10 +277,10 @@ def test_scheduler_holds_parent_until_last_indexer_child_is_free():
     allocator = pool.DSASharedBundleAllocator(pool.DSAResidentBlockLayout(actual, 1))
     indexer = ns["DSASharedLogicalBlockPool"](allocator, INDEXER)
     latent = ns["DSASharedLogicalBlockPool"](allocator, LATENT)
-    pages = indexer.get_new_blocks(27)
-    assert [p.block_id for p in pages] == list(range(27, 54))
+    pages = indexer.get_new_blocks(63)
+    assert [p.block_id for p in pages] == list(range(63, 126))
     indexer.free_blocks(pages[:-1])
     assert latent.get_num_free_blocks() == 0
     indexer.free_blocks(pages[-1:])
-    assert [p.block_id for p in latent.get_new_blocks(1)] == [2, 3]
+    assert [p.block_id for p in latent.get_new_blocks(1)] == [4, 5, 6, 7]
     assert indexer.get_num_free_blocks() == 0
