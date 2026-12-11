@@ -251,10 +251,10 @@ class DSAResidentBundle:
         return latent_width * self.latent_block_bytes
 
     @cached_property
-    def indexer_map_bytes_per_bundle(self) -> int:
-        # One int32 native page ID per logical child in each registered K/scale plane.
+    def indexer_template_bytes(self) -> int:
+        # One (base, stride) int64 pair per child and plane, shared by all parents.
         planes = sum(len(sizes) for _, sizes in self.indexer_pages)
-        return planes * self.blocks_per_bundle(DSASharedBlockOwner.INDEXER) * 4
+        return planes * self.blocks_per_bundle(DSASharedBlockOwner.INDEXER) * 2 * 8
 
     def blocks_per_bundle(self, owner: DSASharedBlockOwner) -> int:
         if owner == DSASharedBlockOwner.LATENT:
@@ -363,7 +363,7 @@ class DSAResidentBlockLayout:
     @cached_property
     def indexer_lookup(self) -> "DSAResidentPageMap":
         fields = [f for layer in self.physical_planes[1].values() for f in layer]
-        return DSAResidentPageMap(fields, self.capacity_bundles + 1)
+        return DSAResidentPageMap(fields)
 
     def row_count(self, owner: DSASharedBlockOwner) -> int:
         return (self.capacity_bundles + 1) * self.blocks_per_bundle(owner)
@@ -436,20 +436,17 @@ class DSAResidentPlane(NamedTuple):
 
 
 class DSAResidentPageMap:
-    """Worker-owned native page IDs shared by attention and the KV connector."""
+    """One physical bundle's page bases and parent strides, in native page units."""
 
-    def __init__(self, fields: list[DSAResidentPlane], parent_count: int):
+    def __init__(self, fields: list[DSAResidentPlane]):
         import torch
 
         if max(f.physical_blocks for f in fields) - 1 > torch.iinfo(torch.int32).max:
             raise ValueError("Resident indexer page IDs exceed the int32 block table")
-        coefficients = torch.tensor(
-            [f.addresses for f in fields], dtype=torch.int32, device="cpu"
+        # This is also the native LMCache-Ascend operator's compact map format.
+        self.host = torch.tensor(
+            [f.addresses for f in fields], dtype=torch.int64, device="cpu"
         )
-        parents = torch.arange(parent_count, dtype=torch.int32, device="cpu")
-        pages = parents[None, :, None] * coefficients[:, None, :, 1]
-        pages.add_(coefficients[:, None, :, 0])
-        self.host = pages.flatten(1)
         self._device_maps = {}
 
     def on_device(self, device):

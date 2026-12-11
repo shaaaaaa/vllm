@@ -1487,10 +1487,11 @@ def get_kv_cache_config_from_groups(
                 alignment = getattr(
                     indexer_group.kv_cache_spec, "shared_pool_alignment_bytes", 0
                 )
-                bytes_per_bundle = (
-                    model.bundle_bytes + model.indexer_map_bytes_per_bundle
+                usable = (
+                    (available_memory - alignment - model.indexer_template_bytes)
+                    // model.bundle_bytes
+                    - 1
                 )
-                usable = (available_memory - alignment) // bytes_per_bundle - 1
                 bundles = may_override_num_blocks(vllm_config, usable)
                 if for_profiling:
                     # The profiling override is a count of dummy request rows.
@@ -2372,9 +2373,11 @@ def _max_memory_usage_bytes_from_groups(
             if isinstance(layout, DSAResidentBlockLayout):
                 alignment = getattr(indexer_group.kv_cache_spec, "shared_pool_alignment_bytes", 0)
                 model = layout.model
-                return (bundles + 1) * (
-                    model.bundle_bytes + model.indexer_map_bytes_per_bundle
-                ) + alignment
+                return (
+                    (bundles + 1) * model.bundle_bytes
+                    + model.indexer_template_bytes
+                    + alignment
+                )
             return (bundles + 1) * layout.allocation_bytes_per_bundle(
                 len(latent_group.layer_names), len(indexer_group.layer_names)
             ) + layout.allocation_overhead_bytes(
