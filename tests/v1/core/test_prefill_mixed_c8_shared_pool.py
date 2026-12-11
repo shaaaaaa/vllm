@@ -265,8 +265,8 @@ def test_model_resident_pool_budget_and_rank_reconciliation(api):
     ns["_project_kv_cache_groups_to_worker"] = lambda *_: groups
     ns["KVCacheConfig"] = lambda **kw: NS(dsa_paired_bank_slots=0, **kw)
     worker = {name: g.kv_cache_spec for g in groups for name in g.layer_names}
-    footprint = 4 * 91_008 * 128
-    map_bytes = (6 + 16 * 2) * 63 * 2 * 8
+    footprint = 91_008 * 128
+    map_bytes = (6 + 16 * 2) * 25 * 2 * 8
     fixed_bytes = map_bytes + ix.shared_pool_alignment_bytes
     configs = ns["get_kv_cache_configs"](
         config,
@@ -279,8 +279,8 @@ def test_model_resident_pool_budget_and_rank_reconciliation(api):
         assert allocation.size == 5 * footprint
         assert allocation.shared_by == latent.layer_names + indexer.layer_names
     layout = api.dsa_group_block_layout(latent, indexer, 4)
-    assert layout.latent_blocks_per_bundle == 4
-    assert layout.indexer_blocks_per_bundle == 63
+    assert layout.latent_blocks_per_bundle == 1
+    assert layout.indexer_blocks_per_bundle == 25
     assert layout.model.indexer_block_bytes == 3_616 * 128
     assert layout.model.indexer_template_bytes == map_bytes
     assert ns["get_kv_cache_config_from_groups"](
@@ -290,4 +290,4 @@ def test_model_resident_pool_budget_and_rank_reconciliation(api):
     warmup = ns["get_kv_cache_config_from_groups"](
         config, groups, 0, for_profiling=True
     )
-    assert warmup.num_blocks + 1 == 16 + 2
+    assert warmup.num_blocks + 1 == 64 + 3

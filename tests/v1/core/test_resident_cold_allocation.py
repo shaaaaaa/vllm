@@ -9,7 +9,7 @@ from types import SimpleNamespace as NS
 import pytest
 
 
-def manager(dcp_size=1, *, ring=False):
+def manager(dcp_size=1, *, ring=False, bundle_width=2):
     path = (
         Path(__file__).resolve().parents[3]
         / "vllm/v1/core/single_type_kv_cache_manager.py"
@@ -65,12 +65,15 @@ def manager(dcp_size=1, *, ring=False):
         return blocks
 
     instance.block_pool = NS(
-        blocks_per_bundle=2, get_new_blocks=allocate, get_num_free_blocks=lambda: 1000
+        blocks_per_bundle=bundle_width,
+        get_new_blocks=allocate,
+        get_num_free_blocks=lambda: 1000,
     )
     instance.kv_cache_spec = NS(dsa_dcp_size=dcp_size if dcp_size > 1 else None)
     instance.block_size = 128 * dcp_size
     instance.scratch_blocks = 64 if ring else 32
     instance.ring_scratch = ring
+    instance.preload = instance._pending_preload = None
     instance._null_block = NS(block_id=0, is_null=True)
     instance._compact_external_prefix_tokens = {}
     instance._compact_external_released_blocks = {}
@@ -81,14 +84,17 @@ def manager(dcp_size=1, *, ring=False):
 
 
 @pytest.mark.parametrize("length", [2, 127, 128, 129, 280, 1025, 4095, 4096, 4097])
-def test_short_cold_admission_budget_matches_real_allocation(length):
-    allocator, issued = manager()
+@pytest.mark.parametrize("bundle_width", [1, 2])
+def test_short_cold_admission_budget_matches_real_allocation(length, bundle_width):
+    allocator, issued = manager(bundle_width=bundle_width)
     required = allocator.get_num_blocks_to_allocate_compact_external(
         "r", length, [], length - 1, length - 1
     )
     allocator.allocate_new_computed_blocks_compact_external("r", [], 0, length - 1)
     allocator.allocate_new_blocks_compact_external("r", length, length - 1)
-    assert len(issued) == required == ((length + 255) // 256) * 2
+    bundle_tokens = 128 * bundle_width
+    parents = (length + bundle_tokens - 1) // bundle_tokens
+    assert len(issued) == required == parents * bundle_width
     assert all(not block.is_null for block in allocator.req_to_blocks["r"])
     original = list(allocator.req_to_blocks["r"])
     # Growing beyond scratch retains every previously loaded slot.

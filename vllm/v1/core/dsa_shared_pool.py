@@ -6,6 +6,7 @@ from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from enum import Enum
 from functools import cached_property
+from itertools import accumulate, islice
 from math import gcd
 from types import MappingProxyType
 from typing import Any, NamedTuple
@@ -179,8 +180,6 @@ class DSAResidentBundle:
     # (registered layer, bytes in one page of each of its cache tensors)
     latent_pages: tuple[tuple[str, tuple[int, ...]], ...]
     indexer_pages: tuple[tuple[str, tuple[int, ...]], ...]
-    # Width of the original unquantized indexer key page used for sharing K/PE.
-    logical_indexer_page_bytes: int = 0
 
     @classmethod
     def from_groups(cls, latent: Any, indexer: Any) -> "DSAResidentBundle":
@@ -234,7 +233,6 @@ class DSAResidentBundle:
                 )
                 for name in indexer.layer_names
             ),
-            float_page[0],
         )
 
     @cached_property
@@ -247,8 +245,7 @@ class DSAResidentBundle:
 
     @cached_property
     def bundle_bytes(self) -> int:
-        latent_width = self.blocks_per_bundle(DSASharedBlockOwner.LATENT)
-        return latent_width * self.latent_block_bytes
+        return self.latent_block_bytes
 
     @cached_property
     def indexer_template_bytes(self) -> int:
@@ -258,16 +255,15 @@ class DSAResidentBundle:
 
     def blocks_per_bundle(self, owner: DSASharedBlockOwner) -> int:
         if owner == DSASharedBlockOwner.LATENT:
-            return 4
+            return 1
         if owner == DSASharedBlockOwner.INDEXER:
             return len(next(iter(self.indexer_placement.values()))[0][1])
         raise ValueError(f"Invalid decoder bundle owner {owner}")
 
     @cached_property
     def donor_planes(self) -> tuple[tuple[str, int, int], ...]:
-        latent_width = self.blocks_per_bundle(DSASharedBlockOwner.LATENT)
         planes = [
-            (name, field, size * latent_width)
+            (name, field, size)
             for name, sizes in self.latent_pages
             for field, size in enumerate(sizes)
         ]
@@ -278,64 +274,67 @@ class DSAResidentBundle:
 
     @cached_property
     def indexer_placement(self):
-        """Use opposite halves of each donor for two registered indexer layers."""
-        donors_per_band = _cdiv(len(self.indexer_pages), 2)
-        band_count = len(self.latent_pages) // donors_per_band
-        if not band_count:
-            raise ValueError(
-                "A decoder bundle needs one latent layer per pair of indexer layers"
-            )
-
-        # Each half retains the original K run followed by the PE run.
-        # An unpaired last indexer layer uses the front half of its donor.
-        shapes = {sizes for _, sizes in self.indexer_pages}
-        slot_bytes = max(self.logical_indexer_page_bytes, max(map(sum, shapes)))
-        native_sizes = {size for sizes in shapes for size in sizes}
-        pages_per_half = self.blocks_per_bundle(DSASharedBlockOwner.LATENT) // 2
-        half_widths = tuple(pages_per_half * size for size in self.latent_pages[0][1])
-        counts = tuple(
-            width // slot_bytes if all(width % s == 0 for s in native_sizes) else 0
-            for width in half_widths
-        )
-        if not any(counts):
-            raise ValueError("Registered indexer pages do not fit in a latent layer")
-        offsets = {
-            sizes: self._indexer_band_offsets(sizes, counts) for sizes in shapes
-        }
-        donors = {
-            (name, plane): i for i, (name, plane, _) in enumerate(self.donor_planes)
-        }
-        layers = {}
-        for j, (name, sizes) in enumerate(self.indexer_pages):
-            first_donor, half = divmod(j, 2)
-            donor_layers = self.latent_pages[
-                first_donor : band_count * donors_per_band : donors_per_band
+        """Pack native pages once, in layer/child order within each page size."""
+        capacities = [capacity for _, _, capacity in self.donor_planes]
+        donor_starts = list(accumulate(capacities, initial=0))
+        planes = Counter(size for _, sizes in self.indexer_pages for size in sizes)
+        # Both the donor base and its parent stride must be in native page units.
+        eligible = {
+            size: [
+                i
+                for i, cap in enumerate(capacities)
+                if cap % size == 0 and donor_starts[i] % size == 0
             ]
-            layers[name] = tuple(
-                (
-                    size,
-                    tuple(
-                        (donors[latent_name, plane], half * half_widths[plane] + start)
-                        for latent_name, _ in donor_layers
-                        for plane, start in field_offsets
-                    ),
-                )
-                for size, field_offsets in zip(sizes, offsets[sizes], strict=True)
-            )
-        return layers
+            for size in sorted(planes, reverse=True)
+        }
 
-    @staticmethod
-    def _indexer_band_offsets(sizes: tuple[int, ...], counts: tuple[int, ...]):
-        # Both native tensors retain the same K/PE split. In a C8 donor
-        # the keys are consecutive, followed by their consecutive scales.
-        positions: list[list[tuple[int, int]]] = [[] for _ in sizes]
-        for plane, count in enumerate(counts):
-            end = 0
-            for size, locations in zip(sizes, positions, strict=True):
-                start = _cdiv(end, size) * size
-                locations.extend((plane, start + i * size) for i in range(count))
-                end = start + count * size
-        return positions
+        def pack(width):
+            used = [0] * len(capacities)
+            runs = {}
+            for size, donors in eligible.items():
+                remaining = width * planes[size]
+                runs[size] = []
+                for donor in donors:
+                    start = _cdiv(used[donor], size) * size
+                    count = min(remaining, (capacities[donor] - start) // size)
+                    if count:
+                        runs[size].append((donor, start, count))
+                        used[donor] = start + count * size
+                        remaining -= count
+                        if remaining == 0:
+                            break
+                if remaining:
+                    return None
+            return runs
+
+        width = self.bundle_bytes // self.indexer_block_bytes
+        runs = pack(width) if width else None
+        if runs is None:
+            # The byte bound can include tails too small for a whole native page.
+            low, high = 0, width
+            while high - low > 1:
+                middle = (low + high) // 2
+                candidate = pack(middle)
+                if candidate is None:
+                    high = middle
+                else:
+                    low, runs = middle, candidate
+            if runs is None:
+                raise ValueError(
+                    "One latent bundle cannot fit the registered indexer pages"
+                )
+            width = low
+
+        def locations(size, segments):
+            for donor, start, count in segments:
+                for offset in range(start, start + count * size, size):
+                    yield donor, offset
+
+        pages = {size: locations(size, segments) for size, segments in runs.items()}
+        return {
+            name: tuple((size, tuple(islice(pages[size], width))) for size in sizes)
+            for name, sizes in self.indexer_pages
+        }
 
 
 @dataclass(frozen=True)
