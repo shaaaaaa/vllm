@@ -934,8 +934,14 @@ class DSALatentManager(FullAttentionManager):
         )
         compact = compact_requests is not None and request_id in compact_requests
         offset = self.dcp_live_origin_blocks if compact else 0
-        start = offset or self.local_resident_prefix_blocks or self.scratch_blocks
-        end = min(offset + committed_end // self.block_size, len(blocks))
+        # The shared pool allocates and reclaims whole parents. Keep boundary
+        # parents intact so a later dense recovery can refill whole parents too.
+        start = self._round_up_to_bundle(
+            offset or self.local_resident_prefix_blocks or self.scratch_blocks
+        )
+        end = self._round_down_to_bundle(
+            min(offset + committed_end // self.block_size, len(blocks))
+        )
         if compact:
             released_blocks = self._compact_external_released_blocks
             released_blocks[request_id] = max(

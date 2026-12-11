@@ -61,6 +61,8 @@ def manager(dcp_size=1, *, ring=False, bundle_width=2):
     issued = []
 
     def allocate(count, *, contiguous=False):
+        # DSASharedLogicalBlockPool returns all children of each allocated parent.
+        count = (count + bundle_width - 1) // bundle_width * bundle_width
         blocks = [NS(block_id=len(issued) + i + 1, is_null=False) for i in range(count)]
         issued.extend(blocks)
         return blocks
@@ -242,6 +244,30 @@ def test_failed_fixed_allocation_returns_the_contiguous_ring():
         a.allocate_new_computed_blocks_compact_external("r", [], 0, 100 * a.block_size)
     assert len(freed) == a.scratch_blocks and freed == issued
     assert "r" not in a.req_to_blocks and not a.is_compact_external("r")
+
+
+@pytest.mark.parametrize("dcp_size", [1, 4])
+@pytest.mark.parametrize("width", [1, 2, 3, 4])
+def test_partial_saved_parent_can_recover_dense_prefix(dcp_size, width):
+    a, _ = manager(dcp_size, ring=True, bundle_width=width)
+    reserve = a._round_up_to_bundle(a.scratch_blocks) + 4 * width
+    if dcp_size == 1:
+        a.local_resident_prefix_blocks = reserve
+    else:
+        a.dcp_live_origin_blocks = reserve
+    a.block_pool.free_blocks = lambda freed: None
+    prefix = 96 * a.block_size
+    a.allocate_new_computed_blocks_compact_external("r", [], 0, prefix)
+    a.allocate_new_blocks_compact_external("r", prefix + 1, prefix + 1)
+    reserved = a.req_to_blocks["r"][:reserve]
+    a.remove_saved_decode_window_blocks("r", prefix - a.block_size)
+    # An external-load fallback materializes the prompt, including the
+    # boundary parent which straddled the preceding save checkpoint.
+    budget = a.get_num_blocks_to_allocate("r", prefix, [], 0, prefix)
+    recovered = a._allocate_compact_request_blocks("r", prefix, prefix)
+    assert len(recovered) == budget
+    assert a.req_to_blocks["r"][:reserve] == reserved
+    assert all(not block.is_null for block in a.req_to_blocks["r"])
 
 
 @pytest.mark.parametrize("dcp_size", [1, 4])
