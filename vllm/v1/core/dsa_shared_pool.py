@@ -250,6 +250,12 @@ class DSAResidentBundle:
         latent_width = self.blocks_per_bundle(DSASharedBlockOwner.LATENT)
         return latent_width * self.latent_block_bytes
 
+    @cached_property
+    def indexer_map_bytes_per_bundle(self) -> int:
+        # One int32 native page ID per logical child in each registered K/scale plane.
+        planes = sum(len(sizes) for _, sizes in self.indexer_pages)
+        return planes * self.blocks_per_bundle(DSASharedBlockOwner.INDEXER) * 4
+
     def blocks_per_bundle(self, owner: DSASharedBlockOwner) -> int:
         if owner == DSASharedBlockOwner.LATENT:
             return 4
@@ -354,6 +360,11 @@ class DSAResidentBlockLayout:
     def indexer_blocks_per_bundle(self) -> int:
         return self.model.blocks_per_bundle(DSASharedBlockOwner.INDEXER)
 
+    @cached_property
+    def indexer_lookup(self) -> "DSAResidentPageMap":
+        fields = [f for layer in self.physical_planes[1].values() for f in layer]
+        return DSAResidentPageMap(fields, self.capacity_bundles + 1)
+
     def row_count(self, owner: DSASharedBlockOwner) -> int:
         return (self.capacity_bundles + 1) * self.blocks_per_bundle(owner)
 
@@ -422,6 +433,38 @@ class DSAResidentPlane(NamedTuple):
     physical_blocks: int
     # Address of logical child in parent: base[child] + parent * stride[child].
     addresses: tuple[tuple[int, int], ...]
+
+
+class DSAResidentPageMap:
+    """Worker-owned native page IDs shared by attention and the KV connector."""
+
+    def __init__(self, fields: list[DSAResidentPlane], parent_count: int):
+        import torch
+
+        if max(f.physical_blocks for f in fields) - 1 > torch.iinfo(torch.int32).max:
+            raise ValueError("Resident indexer page IDs exceed the int32 block table")
+        coefficients = torch.tensor(
+            [f.addresses for f in fields], dtype=torch.int32, device="cpu"
+        )
+        parents = torch.arange(parent_count, dtype=torch.int32, device="cpu")
+        pages = parents[None, :, None] * coefficients[:, None, :, 1]
+        pages.add_(coefficients[:, None, :, 0])
+        self.host = pages.flatten(1)
+        self._device_maps = {}
+
+    def on_device(self, device):
+        import torch
+
+        device = torch.device(device)
+        if device.type == "cpu":
+            return self.host
+        if device.index is None:
+            device = torch.device(
+                device.type, torch.get_device_module(device).current_device()
+            )
+        if device not in self._device_maps:
+            self._device_maps[device] = self.host.to(device)
+        return self._device_maps[device]
 
 
 def dsa_group_block_layout(

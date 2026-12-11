@@ -79,8 +79,14 @@ def test_indexer_layer_pairs_use_separate_halves(
     layout = pool.DSAResidentBlockLayout(spec, usable_parents)
     latent, indexer = layout.physical_planes
     assert layout.indexer_blocks_per_bundle == bands * 9
+    lookup = layout.indexer_lookup
+    assert lookup is layout.indexer_lookup and lookup.on_device("cpu") is lookup.host
+    assert lookup.host.nbytes == (usable_parents + 1) * spec.indexer_map_bytes_per_bundle
+    rows = lookup.host.split([len(sizes) for _, sizes in spec.indexer_pages])
+    page_ids = [row.tolist() for row in rows]
     for parent in range(usable_parents + 1):  # Include the padding parent.
         for child in range(layout.indexer_blocks_per_bundle):
+            logical = parent * layout.indexer_blocks_per_bundle + child
             band, slot = divmod(child, 9)
             donor_field = int(slot == 8)  # Eight children in K, one in PE.
             for j, (name, sizes) in enumerate(spec.indexer_pages):
@@ -98,6 +104,7 @@ def test_indexer_layer_pairs_use_separate_halves(
                 key = indexer[name][0]
                 base, stride = key.addresses[child]
                 assert key.offset + (base + parent * stride) * key_size == key_start
+                assert key.offset + page_ids[j][0][logical] * key_size == key_start
                 assert key_start + key_size <= half_end
                 if len(sizes) == 2:
                     # Scale follows the full run of keys in the same donor.
@@ -110,6 +117,7 @@ def test_indexer_layer_pairs_use_separate_halves(
                     assert scale.offset + (base + parent * stride) * scale_size == (
                         scale_start
                     )
+                    assert scale.offset + page_ids[j][1][logical] * scale_size == scale_start
                     assert scale_start + scale_size <= half_end
 
 

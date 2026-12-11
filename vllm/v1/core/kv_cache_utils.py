@@ -1487,7 +1487,10 @@ def get_kv_cache_config_from_groups(
                 alignment = getattr(
                     indexer_group.kv_cache_spec, "shared_pool_alignment_bytes", 0
                 )
-                usable = (available_memory - alignment) // model.bundle_bytes - 1
+                bytes_per_bundle = (
+                    model.bundle_bytes + model.indexer_map_bytes_per_bundle
+                )
+                usable = (available_memory - alignment) // bytes_per_bundle - 1
                 bundles = may_override_num_blocks(vllm_config, usable)
                 if for_profiling:
                     # The profiling override is a count of dummy request rows.
@@ -1499,9 +1502,7 @@ def get_kv_cache_config_from_groups(
                         - 1,
                     )
                 size = (bundles + 1) * model.bundle_bytes
-                if bundles < 1 or (
-                    not for_profiling and size + alignment > available_memory
-                ):
+                if bundles < 1 or (not for_profiling and bundles > usable):
                     raise ValueError(
                         "Resident DSA bundles exceed the available KV memory"
                     )
@@ -2370,7 +2371,10 @@ def _max_memory_usage_bytes_from_groups(
                 )
             if isinstance(layout, DSAResidentBlockLayout):
                 alignment = getattr(indexer_group.kv_cache_spec, "shared_pool_alignment_bytes", 0)
-                return (bundles + 1) * layout.model.bundle_bytes + alignment
+                model = layout.model
+                return (bundles + 1) * (
+                    model.bundle_bytes + model.indexer_map_bytes_per_bundle
+                ) + alignment
             return (bundles + 1) * layout.allocation_bytes_per_bundle(
                 len(latent_group.layer_names), len(indexer_group.layer_names)
             ) + layout.allocation_overhead_bytes(

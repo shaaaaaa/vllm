@@ -266,10 +266,12 @@ def test_model_resident_pool_budget_and_rank_reconciliation(api):
     ns["KVCacheConfig"] = lambda **kw: NS(dsa_paired_bank_slots=0, **kw)
     worker = {name: g.kv_cache_spec for g in groups for name in g.layer_names}
     footprint = 4 * 91_008 * 128
+    map_bytes = (6 + 16 * 2) * 63 * 4
+    budget_per_bundle = footprint + map_bytes
     configs = ns["get_kv_cache_configs"](
         config,
         [worker, worker],
-        [n * footprint + ix.shared_pool_alignment_bytes for n in (7, 5)],
+        [n * budget_per_bundle + ix.shared_pool_alignment_bytes for n in (7, 5)],
     )
     for result in configs:
         assert result.num_blocks == 4
@@ -280,6 +282,10 @@ def test_model_resident_pool_budget_and_rank_reconciliation(api):
     assert layout.latent_blocks_per_bundle == 4
     assert layout.indexer_blocks_per_bundle == 63
     assert layout.model.indexer_block_bytes == 3_616 * 128
+    assert layout.model.indexer_map_bytes_per_bundle == map_bytes
+    assert ns["get_kv_cache_config_from_groups"](
+        config, groups, 5 * budget_per_bundle + ix.shared_pool_alignment_bytes - 1
+    ).num_blocks == 3
     config.cache_config.num_gpu_blocks_override = 64
     warmup = ns["get_kv_cache_config_from_groups"](
         config, groups, 0, for_profiling=True
