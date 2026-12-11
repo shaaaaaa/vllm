@@ -26,7 +26,7 @@ LATENT = pool.DSASharedBlockOwner.LATENT
 INDEXER = pool.DSASharedBlockOwner.INDEXER
 
 
-def model(latent_count, indexers, c8, *, block=128, heads=1):
+def model(latent_count, indexers, c8, *, block=128, heads=1, latent_width=1):
     fp16 = SimpleNamespace(itemsize=2)
     args = dict(block_size=block, num_kv_heads=heads, dtype=fp16)
     latent = SimpleNamespace(
@@ -42,6 +42,7 @@ def model(latent_count, indexers, c8, *, block=128, heads=1):
             indexer_c8_layer_names=c8,
             c8_k_cache_dtype=SimpleNamespace(itemsize=1),
             c8_k_scale_cache_dtype=fp16,
+            dsa_latent_blocks_per_bundle=latent_width,
         ),
     )
     return pool.DSAResidentBundle.from_groups(latent, indexer)
@@ -67,21 +68,27 @@ def test_model_shape_and_precision_determine_capacity():
 
 @pytest.mark.parametrize("usable_parents", [2, 3])
 @pytest.mark.parametrize(
-    "latent_count,layer_ids,c8,width",
+    "latent_count,layer_ids,c8,latent_width,width",
     [
-        (79, [0, 1, 2, *range(6, 79, 4)], slice(3, 19), 25),
-        (9, [0, 3, 8], slice(1, 3), 20),
+        (79, [0, 1, 2, *range(6, 79, 4)], slice(3, 19), 1, 25),
+        (79, [0, 1, 2, *range(6, 79, 4)], slice(3, 19), 3, 75),
+        (79, [0, 1, 2, *range(6, 79, 4)], slice(3, 19), 4, 100),
+        (79, [0, 1, 2, *range(6, 79, 4)], slice(3, 19), 8, 201),
+        (9, [0, 3, 8], slice(1, 3), 1, 20),
     ],
-    ids=["glm53", "three-indexer-layers"],
+    ids=["glm53", "glm53-three", "glm53-four", "glm53-eight", "three-indexer-layers"],
 )
 def test_indexer_template_keeps_each_native_page_in_one_donor(
-    usable_parents, latent_count, layer_ids, c8, width
+    usable_parents, latent_count, layer_ids, c8, latent_width, width
 ):
     names = [f"i{layer}" for layer in layer_ids]
-    spec = model(latent_count, names, tuple(names[c8]))
+    spec = model(latent_count, names, tuple(names[c8]), latent_width=latent_width)
     layout = pool.DSAResidentBlockLayout(spec, usable_parents)
-    latent, indexer = layout.physical_planes
     assert layout.indexer_blocks_per_bundle == width
+    assert layout.latent_blocks_per_bundle == latent_width
+    assert spec.bundle_bytes == latent_width * spec.latent_block_bytes
+    assert "indexer_placement" not in spec.__dict__
+    latent, indexer = layout.physical_planes
     lookup = layout.indexer_lookup
     assert lookup is layout.indexer_lookup and lookup.on_device("cpu") is lookup.host
     assert lookup.host.nbytes == spec.indexer_template_bytes
@@ -101,6 +108,10 @@ def test_indexer_template_keeps_each_native_page_in_one_donor(
                     assert next_pos == pos + size
             for child, (donor, pos) in enumerate(placements):
                 lname, field, capacity = spec.donor_planes[donor]
+                assert (
+                    latent[lname][field].physical_blocks
+                    == (usable_parents + 1) * latent_width
+                )
                 assert pos % size == 0 and 0 <= pos <= capacity - size
                 native = indexer[name][p]
                 base, stride = templates[j][p][child]
@@ -109,7 +120,7 @@ def test_indexer_template_keeps_each_native_page_in_one_donor(
                     assert (
                         address == latent[lname][field].offset + parent * capacity + pos
                     )
-        if len(fields) == 2:
+        if len(fields) == 2 and latent_width == 1:
             # These fixtures place every C8 key and its scale in distinct slices.
             assert all(
                 key[0] != scale[0] for key, scale in zip(fields[0][1], fields[1][1])
@@ -145,9 +156,14 @@ def test_one_latent_bundle_must_fit_one_complete_indexer():
         (9, 3, 2),
     ],
 )
-def test_dense_views_isolate_owners_across_releases(latent_count, indexers, c8):
+@pytest.mark.parametrize("latent_width", [1, 3])
+def test_dense_views_isolate_owners_across_releases(
+    latent_count, indexers, c8, latent_width
+):
     names = [f"i{i}" for i in range(indexers)]
-    model_spec = model(latent_count, names, names[:c8], block=4)
+    model_spec = model(
+        latent_count, names, names[:c8], block=4, latent_width=latent_width
+    )
     layout = pool.DSAResidentBlockLayout(model_spec, 3)
     allocator = pool.DSASharedBundleAllocator(layout)
     memory = bytearray(model_spec.bundle_bytes * 4)
@@ -257,7 +273,10 @@ def test_config_uses_backend_registered_specs_in_either_order():
     assert ns["KVCacheConfig"](4, [], [latent, indexer]).dsa_resident_layout is None
 
 
-def test_scheduler_holds_parent_until_last_indexer_child_is_free():
+@pytest.mark.parametrize("latent_width,indexer_width", [(1, 25), (4, 100)])
+def test_scheduler_holds_parent_until_last_indexer_child_is_free(
+    latent_width, indexer_width
+):
     @dataclass
     class Block:
         block_id: int
@@ -266,14 +285,17 @@ def test_scheduler_holds_parent_until_last_indexer_child_is_free():
 
     ns = dict(vars(pool), KVCacheBlock=Block)
     _read_classes("vllm/v1/core/block_pool.py", {"DSASharedLogicalBlockPool"}, ns)
-    actual = model(79, [f"i{i}" for i in range(22)], tuple(f"i{i}" for i in range(16)))
+    names = [f"i{i}" for i in range(22)]
+    actual = model(79, names, names[:16], latent_width=latent_width)
     allocator = pool.DSASharedBundleAllocator(pool.DSAResidentBlockLayout(actual, 1))
     indexer = ns["DSASharedLogicalBlockPool"](allocator, INDEXER)
     latent = ns["DSASharedLogicalBlockPool"](allocator, LATENT)
-    pages = indexer.get_new_blocks(25)
-    assert [p.block_id for p in pages] == list(range(25, 50))
+    pages = indexer.get_new_blocks(indexer_width)
+    assert [p.block_id for p in pages] == list(range(indexer_width, 2 * indexer_width))
     indexer.free_blocks(pages[:-1])
     assert latent.get_num_free_blocks() == 0
     indexer.free_blocks(pages[-1:])
-    assert [p.block_id for p in latent.get_new_blocks(1)] == [1]
+    assert [p.block_id for p in latent.get_new_blocks(1)] == list(
+        range(latent_width, 2 * latent_width)
+    )
     assert indexer.get_num_free_blocks() == 0

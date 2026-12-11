@@ -180,6 +180,11 @@ class DSAResidentBundle:
     # (registered layer, bytes in one page of each of its cache tensors)
     latent_pages: tuple[tuple[str, tuple[int, ...]], ...]
     indexer_pages: tuple[tuple[str, tuple[int, ...]], ...]
+    latent_blocks_per_bundle: int = 1
+
+    def __post_init__(self) -> None:
+        if self.latent_blocks_per_bundle < 1:
+            raise ValueError("A decoder bundle needs at least one latent block")
 
     @classmethod
     def from_groups(cls, latent: Any, indexer: Any) -> "DSAResidentBundle":
@@ -233,6 +238,7 @@ class DSAResidentBundle:
                 )
                 for name in indexer.layer_names
             ),
+            getattr(ix, "dsa_latent_blocks_per_bundle", 1),
         )
 
     @cached_property
@@ -245,7 +251,7 @@ class DSAResidentBundle:
 
     @cached_property
     def bundle_bytes(self) -> int:
-        return self.latent_block_bytes
+        return self.latent_block_bytes * self.latent_blocks_per_bundle
 
     @cached_property
     def indexer_template_bytes(self) -> int:
@@ -255,15 +261,15 @@ class DSAResidentBundle:
 
     def blocks_per_bundle(self, owner: DSASharedBlockOwner) -> int:
         if owner == DSASharedBlockOwner.LATENT:
-            return 1
+            return self.latent_blocks_per_bundle
         if owner == DSASharedBlockOwner.INDEXER:
-            return len(next(iter(self.indexer_placement.values()))[0][1])
+            return self._indexer_packing[0]
         raise ValueError(f"Invalid decoder bundle owner {owner}")
 
     @cached_property
     def donor_planes(self) -> tuple[tuple[str, int, int], ...]:
         planes = [
-            (name, field, size)
+            (name, field, size * self.latent_blocks_per_bundle)
             for name, sizes in self.latent_pages
             for field, size in enumerate(sizes)
         ]
@@ -273,8 +279,8 @@ class DSAResidentBundle:
         return tuple(planes)
 
     @cached_property
-    def indexer_placement(self):
-        """Pack native pages once, in layer/child order within each page size."""
+    def _indexer_packing(self):
+        """Size one parent using contiguous runs, before allocating the page map."""
         capacities = [capacity for _, _, capacity in self.donor_planes]
         donor_starts = list(accumulate(capacities, initial=0))
         planes = Counter(size for _, sizes in self.indexer_pages for size in sizes)
@@ -321,9 +327,15 @@ class DSAResidentBundle:
                     low, runs = middle, candidate
             if runs is None:
                 raise ValueError(
-                    "One latent bundle cannot fit the registered indexer pages"
+                    "The physical bundle cannot fit the registered indexer pages"
                 )
             width = low
+        return width, runs
+
+    @cached_property
+    def indexer_placement(self):
+        """Expand one physical bundle into whole native pages in layer/child order."""
+        width, runs = self._indexer_packing
 
         def locations(size, segments):
             for donor, start, count in segments:

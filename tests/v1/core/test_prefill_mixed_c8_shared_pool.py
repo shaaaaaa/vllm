@@ -246,7 +246,10 @@ def test_layout_preserves_legacy_positional_dimensions(api):
     assert prefill.latent_blocks_per_bundle == 4
 
 
-def test_model_resident_pool_budget_and_rank_reconciliation(api):
+@pytest.mark.parametrize("latent_width,indexer_width", [(1, 25), (4, 100), (8, 201)])
+def test_model_resident_pool_budget_and_rank_reconciliation(
+    api, latent_width, indexer_width
+):
     ns = utilities(api, False)
     config, groups, _ = setup_case(api, True, False)
     latent, indexer = groups
@@ -258,6 +261,7 @@ def test_model_resident_pool_budget_and_rank_reconciliation(api):
     latent.kv_cache_spec.num_kv_heads = indexer.kv_cache_spec.num_kv_heads = 1
     ix = indexer.kv_cache_spec
     ix.dsa_model_resident_pool = ix.cache_sparse_c8 = True
+    ix.dsa_latent_blocks_per_bundle = latent_width
     ix.c8_k_scale_cache_dtype = torch.float16
     ix.indexer_c8_layer_names = tuple(indexer.layer_names[:16])
     ix.shared_pool_alignment_bytes = 2 << 20
@@ -265,8 +269,8 @@ def test_model_resident_pool_budget_and_rank_reconciliation(api):
     ns["_project_kv_cache_groups_to_worker"] = lambda *_: groups
     ns["KVCacheConfig"] = lambda **kw: NS(dsa_paired_bank_slots=0, **kw)
     worker = {name: g.kv_cache_spec for g in groups for name in g.layer_names}
-    footprint = 91_008 * 128
-    map_bytes = (6 + 16 * 2) * 25 * 2 * 8
+    footprint = 91_008 * 128 * latent_width
+    map_bytes = (6 + 16 * 2) * indexer_width * 2 * 8
     fixed_bytes = map_bytes + ix.shared_pool_alignment_bytes
     configs = ns["get_kv_cache_configs"](
         config,
@@ -279,8 +283,8 @@ def test_model_resident_pool_budget_and_rank_reconciliation(api):
         assert allocation.size == 5 * footprint
         assert allocation.shared_by == latent.layer_names + indexer.layer_names
     layout = api.dsa_group_block_layout(latent, indexer, 4)
-    assert layout.latent_blocks_per_bundle == 1
-    assert layout.indexer_blocks_per_bundle == 25
+    assert layout.latent_blocks_per_bundle == latent_width
+    assert layout.indexer_blocks_per_bundle == indexer_width
     assert layout.model.indexer_block_bytes == 3_616 * 128
     assert layout.model.indexer_template_bytes == map_bytes
     assert ns["get_kv_cache_config_from_groups"](
@@ -290,4 +294,6 @@ def test_model_resident_pool_budget_and_rank_reconciliation(api):
     warmup = ns["get_kv_cache_config_from_groups"](
         config, groups, 0, for_profiling=True
     )
-    assert warmup.num_blocks + 1 == 64 + 3
+    assert warmup.num_blocks + 1 == (64 + latent_width - 1) // latent_width + (
+        64 + indexer_width - 1
+    ) // indexer_width

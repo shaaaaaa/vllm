@@ -183,6 +183,7 @@ if TYPE_CHECKING:
     VLLM_MQ_MAX_CHUNK_BYTES_MB: int = 16
     VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS: int = 300
     VLLM_KV_CACHE_LAYOUT: Literal["NHD", "HND"] | None = None
+    VLLM_ASCEND_DSA_LATENT_BLOCKS_PER_BUNDLE: int = 1
     VLLM_COMPUTE_NANS_IN_LOGITS: bool = False
     VLLM_USE_NVFP4_CT_EMULATIONS: bool = False
     VLLM_ROCM_QUICK_REDUCE_QUANTIZATION: Literal[
@@ -267,6 +268,18 @@ def maybe_convert_int(value: str | None) -> int | None:
     if value is None:
         return None
     return int(value)
+
+
+def _dsa_latent_blocks_per_bundle() -> int:
+    name = "VLLM_ASCEND_DSA_LATENT_BLOCKS_PER_BUNDLE"
+    raw = os.getenv(name, "1")
+    try:
+        width = int(raw)
+    except ValueError:
+        width = 0
+    if width < 1:
+        raise ValueError(f"{name} must be a positive integer, got {raw!r}")
+    return width
 
 
 def maybe_convert_bool(value: str | None) -> bool | None:
@@ -1365,6 +1378,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_KV_CACHE_LAYOUT": env_with_choices(
         "VLLM_KV_CACHE_LAYOUT", None, ["NHD", "HND"]
     ),
+    # Logical latent blocks in one physical DSA decoder bundle.
+    "VLLM_ASCEND_DSA_LATENT_BLOCKS_PER_BUNDLE": _dsa_latent_blocks_per_bundle,
     # Enable checking whether the generated logits contain NaNs,
     # indicating corrupted output. Useful for debugging low level bugs
     # or bad hardware but it may add compute overhead.
