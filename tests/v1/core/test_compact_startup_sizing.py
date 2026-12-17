@@ -366,12 +366,13 @@ def test_compact_auto_fit_keeps_budget_boundary_monotonic(api):
     assert ns["_max_memory_usage_bytes_from_groups"](config, groups) == needed
 
 
-def test_configurable_ring_scratch_capacity(monkeypatch):
-    from vllm.v1.core.dsa_shared_pool import dsa_scratch_tokens
-
+def test_configurable_ring_scratch_capacity(api, monkeypatch):
+    dsa_scratch_tokens = api.dsa_scratch_tokens
     monkeypatch.setenv("VLLM_ASCEND_SFA_PREFETCH_TYPE", "3")
     monkeypatch.delenv("VLLM_ASCEND_SFA_SCRATCH_TOKENS", raising=False)
-    assert dsa_scratch_tokens(4096) == 8192
+    assert dsa_scratch_tokens(0) == 0
+    assert dsa_scratch_tokens(2048) == dsa_scratch_tokens(4096) == 5120
+    assert dsa_scratch_tokens(8192) == 8192
     for n in (4096, 4113, 6144, 8192, 10003, 32768):
         monkeypatch.setenv("VLLM_ASCEND_SFA_SCRATCH_TOKENS", str(n))
         assert dsa_scratch_tokens(4096) == n

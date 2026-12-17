@@ -45,11 +45,12 @@ def specs(c8=True):
 
 def test_circular_decode_scratch_policy(api, monkeypatch):
     monkeypatch.setenv("VLLM_ASCEND_SFA_PREFETCH_HOST_DMA", "1")
+    monkeypatch.delenv("VLLM_ASCEND_SFA_SCRATCH_TOKENS", raising=False)
     for mode in range(4):
         monkeypatch.setenv("VLLM_ASCEND_SFA_PREFETCH_TYPE", str(mode))
         assert api.dsa_decode_prefetch_type() == mode
         blocks = api.dsa_scratch_blocks_for_topk(2048, 128, 2)
-        assert blocks == (64 if mode == 3 else 32)
+        assert blocks == (40 if mode == 3 else 32)
     monkeypatch.delenv("VLLM_ASCEND_SFA_PREFETCH_TYPE")
     assert api.dsa_decode_prefetch_type() == 2
     monkeypatch.setenv("VLLM_ASCEND_SFA_PREFETCH_TYPE", "4")

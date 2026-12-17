@@ -55,7 +55,8 @@ def dsa_scratch_tokens(query_capacity: int) -> int:
     if not query_capacity or dsa_scratch_multiplier() == 1:
         return query_capacity
     raw = os.getenv("VLLM_ASCEND_SFA_SCRATCH_TOKENS")
-    slots = 2 * query_capacity if raw is None else int(raw)
+    # The first 1024-slot write window leaves 4096 searchable rows by default.
+    slots = max(5120, query_capacity) if raw is None else int(raw)
     if not query_capacity <= slots <= 32768:
         raise ValueError(
             f"VLLM_ASCEND_SFA_SCRATCH_TOKENS must be in "
