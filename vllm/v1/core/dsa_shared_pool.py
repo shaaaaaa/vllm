@@ -41,17 +41,17 @@ def dsa_decode_prefetch_type() -> int:
         if legacy not in ("0", "1"):
             raise ValueError("VLLM_ASCEND_SFA_PREFETCH_HOST_DMA must be 0 or 1")
         return 2 if legacy == "1" else 0
-    if value not in ("0", "1", "2", "3"):
-        raise ValueError("VLLM_ASCEND_SFA_PREFETCH_TYPE must be 0, 1, 2 or 3")
+    if value not in ("0", "1", "2", "3", "4"):
+        raise ValueError("VLLM_ASCEND_SFA_PREFETCH_TYPE must be 0, 1, 2, 3 or 4")
     return int(value)
 
 
 def dsa_scratch_multiplier() -> int:
-    return 2 if os.getenv("VLLM_ASCEND_SFA_PREFETCH_TYPE") == "3" else 1
+    return 2 if os.getenv("VLLM_ASCEND_SFA_PREFETCH_TYPE") in ("3", "4") else 1
 
 
 def dsa_scratch_tokens(query_capacity: int) -> int:
-    """Logical rows in the type-3 ring. Only physical allocations round to pages."""
+    """Logical rows in the type-3/4 ring. Only physical allocations round to pages."""
     if not query_capacity or dsa_scratch_multiplier() == 1:
         return query_capacity
     raw = os.getenv("VLLM_ASCEND_SFA_SCRATCH_TOKENS")
